@@ -1,13 +1,17 @@
 [CmdletBinding()]
 param(
     [string]$Cd = (Get-Location).Path,
+    [ValidateSet("run", "review")]
+    [string]$Mode = "run",
     [string]$Model = $(if ($env:CODEX_WHIP_DEFAULT_MODEL) { $env:CODEX_WHIP_DEFAULT_MODEL } else { "gpt-6.2-sol" }),
     [ValidateSet("low", "medium", "high", "xhigh")]
     [string]$Effort = $(if ($env:CODEX_WHIP_DEFAULT_EFFORT) { $env:CODEX_WHIP_DEFAULT_EFFORT } else { "high" }),
-    [int]$Timeout = $(if ($env:CODEX_WHIP_TIMEOUT) { [int]$env:CODEX_WHIP_TIMEOUT } else { 570 }),
+    [int]$Timeout = $(if ($env:CODEX_WHIP_TIMEOUT) { [int]$env:CODEX_WHIP_TIMEOUT } else { 600 }),
+    [switch]$Search,
     [string]$Prompt = "",
     [string]$PromptFile = "",
     [string[]]$Image = @(),
+    [string[]]$AllowPath = @(),
     [string]$Out = "",
     [switch]$Persist,
     [string]$Label = "-",
@@ -36,6 +40,18 @@ switch ($Model) {
     "astra" { $Model = "gpt-6.2-astra" }
 }
 if ($Worktree) { $Persist = $true }
+
+if ($Mode -eq "review" -and ($Persist -or $Worktree -or $Resume -or $Yolo)) {
+    Write-Error "Mode 'review' is hard-locked read-only & ephemeral (cannot combine with -Persist, -Worktree, -Resume, or -Yolo)."
+    exit 2
+}
+
+foreach ($ap in $AllowPath) {
+    if ([string]::IsNullOrWhiteSpace($ap) -or $ap.StartsWith("/") -or $ap.StartsWith("\") -or $ap.Contains("..") -or ($ap -match '^[A-Za-z]:')) {
+        Write-Error "-AllowPath must be a clean repo-relative path (no root or '..'): $ap"
+        exit 2
+    }
+}
 
 function Resolve-CodexBin {
     if ($env:CODEX_BIN -and (Test-Path $env:CODEX_BIN)) { return $env:CODEX_BIN }
@@ -81,14 +97,14 @@ function Remove-LedgerEntry([string]$SessionId) {
     Set-Content -Path $LedgerPath -Value $lines -Encoding UTF8
 }
 
-function Add-LedgerEntry([string]$SessionId, [string]$Workdir, [string]$Mode, [string]$Note) {
+function Add-LedgerEntry([string]$SessionId, [string]$Workdir, [string]$ModeTag, [string]$Note) {
     if ([string]::IsNullOrWhiteSpace($SessionId)) { return }
     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
     Remove-LedgerEntry $SessionId
     $cleanNote = ($Note -replace "[\t\r\n]", " ").Trim()
     if (-not $cleanNote) { $cleanNote = "-" }
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    Add-Content -Path $LedgerPath -Value "$ts`t$SessionId`t$Workdir`t$Mode`t$cleanNote" -Encoding UTF8
+    Add-Content -Path $LedgerPath -Value "$ts`t$SessionId`t$Workdir`t$ModeTag`t$cleanNote" -Encoding UTF8
 }
 
 function Resolve-SessionRef([string]$Ref, [bool]$RequireUuid = $false) {
@@ -184,6 +200,16 @@ if ($Resume) {
     }
 }
 
+$BaselineHead = ""
+if ($AllowPath.Count -gt 0) {
+    $null = & git -C $Cd rev-parse --is-inside-work-tree 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "-AllowPath requires -Cd to be inside a Git repository: $Cd"
+        exit 2
+    }
+    $BaselineHead = (& git -C $Cd rev-parse HEAD 2>$null | Out-String).Trim()
+}
+
 $RunId = [guid]::NewGuid().ToString("N").Substring(0, 8)
 $RunDir = Join-Path $env:TEMP "codex-whip-$RunId"
 New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
@@ -191,6 +217,7 @@ $LogFile = Join-Path $RunDir "raw.log"
 $OutFile = if ($Out) { $Out } else { Join-Path $RunDir "result.json" }
 
 $CmdArgs = @()
+if ($Search) { $CmdArgs += "--search" }
 if ($ResumeId) {
     $CmdArgs += @("exec", "resume", "--skip-git-repo-check", "-m", $Model, "-c", "model_reasoning_effort=`"$Effort`"", "--output-schema", $SchemaPath, "-o", $OutFile)
     foreach ($img in $Image) { $CmdArgs += @("-i", $img) }
@@ -201,8 +228,14 @@ if ($ResumeId) {
     $CmdArgs += @("exec", "--skip-git-repo-check", "--color", "never", "-m", $Model, "-c", "model_reasoning_effort=`"$Effort`"", "--cd", $Cd, "--output-schema", $SchemaPath, "-o", $OutFile)
     foreach ($img in $Image) { $CmdArgs += @("-i", $img) }
     if ($Worktree) { $CmdArgs += "--worktree" }
-    if (-not $Persist) { $CmdArgs += "--ephemeral" }
-    if ($Yolo) { $CmdArgs += "--dangerously-bypass-approvals-and-sandbox" } else { $CmdArgs += @("-s", "workspace-write") }
+    if ($Mode -eq "review" -or -not $Persist) { $CmdArgs += "--ephemeral" }
+    if ($Mode -eq "review") {
+        $CmdArgs += @("-s", "read-only")
+    } elseif ($Yolo) {
+        $CmdArgs += "--dangerously-bypass-approvals-and-sandbox"
+    } else {
+        $CmdArgs += @("-s", "workspace-write")
+    }
     $CmdArgs += @("--", $Prompt)
 }
 
@@ -249,18 +282,60 @@ $TokensUsed = if ($combined -match '(?m)^tokens used\r?\n\s*([^\r\n]+)') { $Matc
 
 if ($Persist -and -not $ResumeId -and $SessionId) {
     $modeTag = if ($Worktree) { "worktree" } else { "persist" }
-    Add-LedgerEntry -SessionId $SessionId -Workdir $(if ($CodexWorkdir) { $CodexWorkdir } else { $Cd }) -Mode $modeTag -Note $Label
+    Add-LedgerEntry -SessionId $SessionId -Workdir $(if ($CodexWorkdir) { $CodexWorkdir } else { $Cd }) -ModeTag $modeTag -Note $Label
+}
+
+$ScopeStatus = ""
+$ScopeDetail = ""
+if ($AllowPath.Count -gt 0 -and $RC -eq 0) {
+    $ScopeDir = if ($CodexWorkdir -and (Test-Path $CodexWorkdir)) { $CodexWorkdir } else { $Cd }
+    $curHead = (& git -C $ScopeDir rev-parse HEAD 2>$null | Out-String).Trim()
+    $headMoved = ($BaselineHead -and ($curHead -ne $BaselineHead))
+    $dirty = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($gitArgs in @(
+        @("diff", "--cached", "--name-only", "--no-renames"),
+        @("diff", "--name-only", "--no-renames"),
+        @("ls-files", "--others", "--exclude-standard")
+    )) {
+        foreach ($f in (& git -C $ScopeDir @gitArgs 2>$null)) {
+            $norm = ($f.Trim() -replace '\\', '/').TrimStart('./')
+            if ($norm) { [void]$dirty.Add($norm) }
+        }
+    }
+    $normAllow = @($AllowPath | ForEach-Object { ($_ -replace '\\', '/').TrimStart('./').TrimEnd('/') })
+    $violations = @()
+    foreach ($d in $dirty) {
+        $ok = $false
+        foreach ($ap in $normAllow) {
+            if ($d -eq $ap -or $d.StartsWith("$ap/")) { $ok = $true; break }
+        }
+        if (-not $ok) { $violations += $d }
+    }
+    if ($headMoved -or $violations.Count -gt 0) {
+        $reasons = @()
+        if ($headMoved) { $reasons += "HEAD moved ($($BaselineHead.Substring(0,8)) -> $($curHead.Substring(0,8)))" }
+        if ($violations.Count -gt 0) { $reasons += "out_of_scope=$($violations -join ',')" }
+        $ScopeStatus = "VIOLATION"
+        $ScopeDetail = $reasons -join "; "
+        $RC = 3
+    } else {
+        $ScopeStatus = "PASS"
+        $ScopeDetail = "changed=$(if ($dirty.Count -gt 0) { ($dirty | Sort-Object) -join ',' } else { 'none' })"
+    }
 }
 
 Write-Output "codex_exit_code=$RC"
+Write-Output "codex_mode=$Mode"
 Write-Output "codex_model=$Model (effort=$Effort)"
 Write-Output "codex_duration_sec=$Duration"
 Write-Output "codex_tokens=$TokensUsed"
+if ($Search) { Write-Output "codex_search=enabled" }
 if ($timedOut) { Write-Output "codex_timeout_sec=$Timeout" }
 if ($Worktree) {
     Write-Output "codex_worktree=enabled"
     Write-Output "codex_workdir=$(if ($CodexWorkdir) { $CodexWorkdir } else { 'unknown' })"
 }
+if ($ScopeStatus) { Write-Output "codex_scope_gate=$ScopeStatus ($ScopeDetail)" }
 $modeOut = if ($ResumeId) { "resumed" } elseif ($Persist) { "persisted" } else { "ephemeral" }
 Write-Output "codex_session_mode=$modeOut"
 Write-Output "codex_session_id=$SessionId"

@@ -1,0 +1,10 @@
+{
+  "name": "codex-whip",
+  "description": "Tame OpenAI Codex CLI (gpt-6.2-sol / gpt-6.2-astra) into a silent, schema-locked execution worker with always-on routing.",
+  "author": "EddyHai57",
+  "homepage": "https://github.com/EddyHai57/codex-whip",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EddyHai57/codex-whip.git"
+  }
+}

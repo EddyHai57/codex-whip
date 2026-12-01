@@ -1,45 +1,51 @@
 ---
 name: codex-whip
 description: >-
-  Tame the local OpenAI Codex CLI (gpt-6.2-sol / gpt-6.2-astra) into a silent,
-  schema-locked execution worker. Use when the user asks to delegate coding,
-  codebase research, or independent code review to Codex / sol / astra, resume
-  a named Codex milestone session, or open a Codex session in a terminal while
-  keeping the main conversation clean and verified.
+  Default execution harness delegating substantial coding, multi-file refactoring,
+  deep codebase/web research, and independent code reviews to the local OpenAI Codex
+  CLI (gpt-6.2-sol / gpt-6.2-astra) as a silent, schema-locked worker. Use proactively
+  after plans are clear for non-trivial implementation, when doing heavy exploration
+  or debugging, for independent read-only diff reviews, or whenever managing named
+  Codex milestone sessions while keeping the main conversation clean and verified.
 ---
 
 # codex-whip — Silent Execution Harness for Codex CLI
 
-Use the local Codex CLI as an **execution worker** while you remain the **planner, verifier, and communicator**. Never dump Codex's verbose raw logs into the main conversation — consume only its structured JSON receipt plus real artifacts (`git diff`, tests, or on-disk reports).
+Use the local Codex CLI as your **default execution worker** while you remain the **planner, verifier, and communicator**. Never dump Codex's verbose raw logs into the main conversation — consume only its structured JSON receipt plus real artifacts (`git diff`, tests, or on-disk reports).
 
 ## 1. Locate the Wrapper Scripts
 
 Scripts live inside this skill folder under `scripts/`:
 - **macOS / Linux**: `./scripts/run_codex.sh` and `./scripts/open_codex.sh`
-  - Typical installed path: `~/.gemini/config/skills/codex-whip/scripts/run_codex.sh` (Antigravity) or `~/.claude/skills/codex-whip/scripts/run_codex.sh` (Claude Code)
+  - Antigravity plugin path: `~/.gemini/config/plugins/codex-whip/skills/codex-whip/scripts/run_codex.sh`
+  - Claude Code skill path: `~/.claude/skills/codex-whip/scripts/run_codex.sh`
 - **Windows (PowerShell)**: `./scripts/run_codex.ps1` and `./scripts/open_codex.ps1`
 
 Invoke the fixed script path directly (avoid `$()` or chained shell wrappers so prefix-based command approval works cleanly).
 
-## 2. Model, Effort, Isolation & Timeout
+## 2. Mode, Model, Effort, Isolation & Guardrails
 
-- **Default**: `--model sol --effort high` (`gpt-6.2-sol`, `high`) — routine coding, refactoring, PR/code review, targeted research.
-- **Hard tasks**: `--model astra --effort high` (or `xhigh`) (`gpt-6.2-astra`) — complex multi-file debugging, deep root-cause analysis, tricky architecture/algorithms.
-- **Sandbox**: defaults to `-s workspace-write` (non-interactive, no approval prompts). Only add `--yolo` when cross-directory writes or network package installs are explicitly needed.
-- **Worktree isolation (`--worktree`)**: for large/risky refactors or parallel edits inside a Git repo, pass `--worktree` (implies `--persist`). Codex edits an isolated managed Git worktree; inspect `git -C <codex_workdir> diff` before landing changes, then clean up with `--delete`.
-- **Timeout (`--timeout <sec>`)**: defaults to `570` seconds (exits `124` on timeout and kills the process group cleanly). Pass `0` to disable or a higher value for long builds.
-- **Claude Code 600 s cap**: a foreground Bash call is killed at 600 s, possibly before the wrapper prints its receipt (Codex runs in its own process group and may keep running). For tasks expected to exceed ~9 minutes, invoke with `run_in_background` and pass a larger `--timeout`.
+- **Execution Mode (`--mode run|review`)**:
+  - `run` (default): `-s workspace-write` (non-interactive, no approval prompts). Only add `--yolo` when cross-directory writes or network package installs are explicitly needed.
+  - `review`: **hard-locked `-s read-only --ephemeral`** (rejects `--persist`, `--worktree`, `--resume`, `--yolo`). Always use `--mode review` for independent code reviews and read-only diagnostics.
+- **Model & Effort**:
+  - Default: `--model sol --effort high` (`gpt-6.2-sol`, `high`) — routine coding, refactoring, PR/code review, targeted research.
+  - Hard tasks: `--model astra --effort high` (or `xhigh`) (`gpt-6.2-astra`) — complex multi-file debugging, deep root-cause analysis, tricky architecture/algorithms.
+- **Live Web Search (`--search`)**: pass `--search` to enable Codex's native live web search tool for research/survey tasks.
+- **Scope Gate (`--allow-path <rel-path>`)**: repeatable repo-relative file/directory prefix (e.g. `--allow-path src/auth --allow-path tests/auth_test.py`). After Codex finishes, the wrapper checks Git staged + unstaged + untracked paths and `HEAD` stability; any out-of-scope edit or unauthorized commit prints `codex_scope_gate=VIOLATION` and exits `3` (preserving diff for inspection).
+- **Worktree isolation (`--worktree`)**: for large/risky refactors or background writes inside a Git repo, pass `--worktree` (implies `--persist`). Inspect `git -C <codex_workdir> diff` before landing changes, then clean up with `--delete`.
+- **Timeout (`--timeout <sec>`)**: defaults to `600` seconds (exits `124` on timeout and kills the process group cleanly). Pass `0` to disable or a higher value for long builds.
 
 ## 3. Session Lifecycle, Named Ledger & Cleanup
 
 State is stored outside the repo in `~/.codex-whip/sessions.tsv` (shared automatically across Antigravity and Claude Code):
 
-- **One-off tasks (default ephemeral)**: omit `--persist`. Nothing enters Codex's saved history. Always use ephemeral mode for single lookups and **independent code reviews**.
+- **One-off tasks (default ephemeral)**: omit `--persist`. Nothing enters Codex's saved history. Always use ephemeral mode for single lookups and **independent code reviews** (`--mode review`).
 - **Milestone start (`--persist --label "<short-name>"`)**: always assign a clear, human-readable `--label` (e.g. `auth-refactor-v2`). Surface both the `--label` name and `codex_session_id=<UUID>` once briefly to the user.
 - **Same-milestone follow-up (`--resume <uuid|name>`)**: pass either the UUID or the ledger label (never `--last`). Exact label match runs first, then unique substring match (failing with candidates on ambiguity), and recorded `workdir` is auto-restored if `--cd` is omitted.
 - **Finding a session by name**: if the user references a prior Codex task by name or topic, run `--list-sessions` if unsure, or pass the name directly to `--resume <name>`, `open_codex.sh --session <name>`, or `--delete <name>`.
 - **Milestone close / Reset**: once verified and done (or if Codex loops twice and needs a clean reset), delete the session so Codex history never bloats:
-  - Delete one: `run_codex.sh --delete <uuid|label>` (or `--archive <uuid|label>`). Destructive ops accept only a UUID or an **exact** label, never a substring.
+  - Delete one: `run_codex.sh --delete <uuid|name>` (or `--archive <uuid|name>`)
   - Inspect leftovers: `run_codex.sh --list-sessions`
   - Clean all tracked: `run_codex.sh --cleanup-all`
 
@@ -66,19 +72,37 @@ Choose dispatch mode so the user never sits idle unnecessarily:
   - Immediately reply with a 1–2 line confirmation (task label/model + live log hint) and end your turn so the user can keep discussing with you without waiting.
   - When the completion notification arrives, run the Verification Gate (§6) and report the verified outcome.
 - **Two mandatory background guardrails**:
-  1. **Isolate background writes**: if Codex edits files in the background while the foreground conversation may also modify the repo, pass `--worktree` (for Git repos) or scope it to disjoint files to prevent overwrite conflicts. Background read-only analysis/reviews have zero conflict risk.
+  1. **Isolate background writes**: if Codex edits files in the background while the foreground conversation may also modify the repo, pass `--worktree` (for Git repos) or scope it with `--allow-path` to disjoint files to prevent overwrite conflicts. Background read-only analysis/reviews (`--mode review`) have zero conflict risk.
   2. **No concurrent `--resume` on the same session**: never dispatch a second `--resume` to a `--label` / UUID that already has a background run in flight; start a separate session if parallel runs are needed.
 
 ```bash
-# Start a named milestone session (images optional, repeatable)
+# Start a named milestone session with Scope Gate & optional images
 run_codex.sh \
   --cd /path/to/repo \
   --model sol \
   --effort high \
   --persist \
   --label "feature-x" \
-  --image /path/to/screenshot.png \
+  --allow-path src/feature_x \
+  --allow-path tests/test_feature_x.py \
   --prompt-file /tmp/codex-brief.md
+
+# Hard-locked read-only independent review
+run_codex.sh \
+  --cd /path/to/repo \
+  --mode review \
+  --model sol \
+  --effort high \
+  --prompt-file /tmp/codex-review-brief.md
+
+# Live web research with Codex
+run_codex.sh \
+  --cd /tmp \
+  --mode review \
+  --search \
+  --model sol \
+  --effort high \
+  --prompt-file /tmp/codex-research-brief.md
 
 # Resume by name (auto-restores recorded workdir)
 run_codex.sh \
@@ -93,19 +117,17 @@ open_codex.sh --session "feature-x"
 
 Runtime notes:
 - Do not run `--resume` while the user is actively typing inside that same interactive session.
-- `--resume` pins `sandbox_mode="workspace-write"` (unless `--yolo`) and ignores `--worktree`, reusing the recorded workdir.
 - Live monitoring: users can watch raw Codex logs in a side terminal via `tail -F /tmp/codex-whip-latest.log` (macOS/Linux) or `Get-Content "$env:TEMP\codex-whip-latest.log" -Wait` (Windows).
-- Concurrent runs (several Claude Code / Antigravity sessions) are safe: ledger writes take a lock. The `latest` link then points at whichever run started last, so tail the per-run `codex_log` path instead.
 - Forward any user-attached images directly via repeatable `--image <path>` flags.
 - `run_codex.sh` prints `codex_duration_sec` and `codex_tokens` on every run for cost visibility.
 
 ## 6. Independent Verification Gate & Capped 2-Round Review
 
 Never relay Codex's claims blindly:
-- **After implementation**: inspect `git status` / `git diff` yourself and run or verify tests before reporting success.
+- **After implementation**: check `codex_scope_gate` (if `--allow-path` was used), inspect `git status` / `git diff` yourself, and run or verify tests before reporting success.
 - **After research/review**: spot-check cited `file:line` references (or read the on-disk report in `evidence_refs`).
 - **Independent Review (hard cap: 2 rounds max)**:
-  - Always use a **fresh ephemeral** `sol` (`high`) session on the diff — never resume the coding session.
+  - Always use `--mode review` (fresh ephemeral `sol` `high`, hard-locked `read-only`) on the diff — never resume the coding session.
   - Restrict findings to **Blocker / Major issues only** (logic bugs, wrong data definitions, edge-case crashes, security/data-loss risks). Explicitly forbid style/formatting nitpicks.
   - Fix valid Blocker/Major issues and re-check at most once (**max 2 rounds total**). If disagreements remain after round 2, stop looping and present concise tradeoffs to the user.
 - **Speak in your own voice**: translate verified outcomes cleanly for the user — never paste raw Codex chatter.

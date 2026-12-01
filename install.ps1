@@ -17,11 +17,11 @@ if ($All) {
 }
 
 $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$SkillSrc = Join-Path $RepoDir "skill"
+$SkillSrc = Join-Path $RepoDir "skills\codex-whip"
 
-function Install-SkillJunction([string]$ParentDir, [string]$Label) {
+function Install-Junction([string]$Src, [string]$ParentDir, [string]$Name, [string]$Label) {
     New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null
-    $dest = Join-Path $ParentDir "codex-whip"
+    $dest = Join-Path $ParentDir $Name
     if (Test-Path $dest) {
         $item = Get-Item $dest -Force
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -30,15 +30,23 @@ function Install-SkillJunction([string]$ParentDir, [string]$Label) {
             throw "Cannot overwrite existing non-link directory for ${Label}: $dest"
         }
     }
-    New-Item -ItemType Junction -Path $dest -Target $SkillSrc | Out-Null
-    Write-Output "Installed ${Label}: $dest -> $SkillSrc"
+    New-Item -ItemType Junction -Path $dest -Target $Src | Out-Null
+    Write-Output "Installed ${Label}: $dest -> $Src"
 }
 
 if ($Antigravity) {
-    Install-SkillJunction (Join-Path $HOME ".gemini\config\skills") "Antigravity"
+    Install-Junction -Src $RepoDir -ParentDir (Join-Path $HOME ".gemini\config\plugins") -Name "codex-whip" -Label "Antigravity Plugin"
+    $legacySkill = Join-Path $HOME ".gemini\config\skills\codex-whip"
+    if (Test-Path $legacySkill) {
+        $legacyItem = Get-Item $legacySkill -Force
+        if ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            Remove-Item $legacySkill -Force
+            Write-Output "Cleaned legacy Antigravity skill junction: $legacySkill"
+        }
+    }
 }
 if ($Claude) {
-    Install-SkillJunction (Join-Path $HOME ".claude\skills") "Claude Code"
+    Install-Junction -Src $SkillSrc -ParentDir (Join-Path $HOME ".claude\skills") -Name "codex-whip" -Label "Claude Code Skill"
 }
 
 $codexCmd = Get-Command codex -ErrorAction SilentlyContinue
@@ -49,5 +57,7 @@ if ($codexCmd) {
 }
 
 Write-Output ""
-Write-Output "Done! Tip: view latest Codex log in PowerShell with:"
-Write-Output '  Get-Content "$env:TEMP\codex-whip-latest.log" -Wait'
+Write-Output "Done!"
+Write-Output "  - Antigravity: plugin 'codex-whip' is enabled by default (toggle on/off in Settings -> Plugins)."
+Write-Output "  - Claude Code (optional): copy rules\AGENTS.md into ~\.claude\CLAUDE.md to enable always-on routing."
+Write-Output '  - Live Codex logs: Get-Content "$env:TEMP\codex-whip-latest.log" -Wait'

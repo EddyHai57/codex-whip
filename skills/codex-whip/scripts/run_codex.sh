@@ -23,14 +23,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCHEMA_PATH="${SCRIPT_DIR}/../resources/result.schema.json"
 STATE_DIR="${CODEX_WHIP_HOME:-$HOME/.codex-whip}"
 LEDGER_PATH="${STATE_DIR}/sessions.tsv"
-LEDGER_LOCK="${STATE_DIR}/.sessions.lock"
 LATEST_LOG_LINK="/tmp/codex-whip-latest.log"
 
 WORKDIR="$(pwd)"
 WORKDIR_EXPLICIT=0
+MODE="run"
 MODEL="${CODEX_WHIP_DEFAULT_MODEL:-gpt-6.2-sol}"
 EFFORT="${CODEX_WHIP_DEFAULT_EFFORT:-high}"
-TIMEOUT_SEC="${CODEX_WHIP_TIMEOUT:-570}"
+TIMEOUT_SEC="${CODEX_WHIP_TIMEOUT:-600}"
+SEARCH=0
 YOLO=0
 WORKTREE=0
 PERSIST=0
@@ -44,23 +45,27 @@ PROMPT=""
 PROMPT_FILE=""
 OUT_FILE=""
 IMAGES=()
+ALLOW_PATHS=()
 
 usage() {
   cat <<'EOF'
 Usage: run_codex.sh [OPTIONS]
   --cd <dir>                Working directory for Codex (default: current dir; auto-restored on named resume)
+  --mode <run|review>       Execution mode: run (default, workspace-write) | review (hard-locked read-only + ephemeral)
   --model <name>            sol | astra | exact model id (default: gpt-6.2-sol)
   --effort <level>          low | medium | high | xhigh (default: high)
-  --timeout <sec>           Kill run after N seconds, exit 124 (default: 570, under Claude Code's 600 s Bash cap; 0 = no limit)
+  --timeout <sec>           Kill run after N seconds, exit 124 (default: 600; 0 = no limit)
+  --search                  Enable Codex native live web search (--search)
   --prompt <text>           Inline prompt text
   --prompt-file <path>      Read prompt from file (preferred for structured briefs)
   --image <path>            Attach an image file (repeatable)
+  --allow-path <rel-path>   Allowed repo-relative file/dir prefix (repeatable; enables Git Scope Gate, exit 3 on violation)
   --out <path>              Write final JSON message to this path
   --persist                 Persist session so it can be resumed within the same milestone
   --label <name>            Human-readable name recorded in sessions.tsv for persisted sessions
-  --resume <uuid|name>      Resume an existing persisted session by UUID or ledger label (exact, then unique substring)
-  --delete <uuid|name>      Permanently delete a saved Codex session by UUID or exact ledger label
-  --archive <uuid|name>     Archive a saved Codex session by UUID or exact ledger label
+  --resume <uuid|name>      Resume an existing persisted session by UUID or ledger label name
+  --delete <uuid|name>      Permanently delete a saved Codex session by UUID or ledger label name
+  --archive <uuid|name>     Archive a saved Codex session by UUID or ledger label name
   --list-sessions           List active persisted sessions tracked in sessions.tsv
   --cleanup-all             Delete all persisted sessions tracked in sessions.tsv
   --worktree                Run in an isolated managed Git worktree (implies --persist)
@@ -72,7 +77,7 @@ Environment variables:
   CODEX_WHIP_HOME           Directory for sessions.tsv ledger (default: ~/.codex-whip)
   CODEX_WHIP_DEFAULT_MODEL  Default model id (default: gpt-6.2-sol)
   CODEX_WHIP_DEFAULT_EFFORT Default reasoning effort (default: high)
-  CODEX_WHIP_TIMEOUT        Default timeout in seconds (default: 570)
+  CODEX_WHIP_TIMEOUT        Default timeout in seconds (default: 600)
 EOF
 }
 
@@ -80,10 +85,17 @@ is_uuid() {
   [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
 }
 
+validate_allow_path() {
+  local p="$1"
+  if [[ -z "$p" || "$p" == /* || "$p" == *".."* ]]; then
+    echo "Error: --allow-path must be a clean repo-relative path (no leading '/' or '..'): ${p}" >&2
+    return 2
+  fi
+}
+
 resolve_session_ref() {
   local ref="$1"
   local require_uuid="${2:-0}"
-  local exact_only="${3:-0}"
 
   if is_uuid "$ref"; then
     local rec_dir=""
@@ -96,9 +108,9 @@ resolve_session_ref() {
 
   if [[ -s "$LEDGER_PATH" ]]; then
     local matches
-    matches="$(python3 - "$LEDGER_PATH" "$ref" "$exact_only" <<'PY'
+    matches="$(python3 - "$LEDGER_PATH" "$ref" <<'PY'
 import sys
-ledger_path, query, exact_only = sys.argv[1], sys.argv[2].strip().lower(), sys.argv[3] == "1"
+ledger_path, query = sys.argv[1], sys.argv[2].strip().lower()
 rows = []
 with open(ledger_path, "r", encoding="utf-8") as f:
     for line in f:
@@ -110,7 +122,7 @@ with open(ledger_path, "r", encoding="utf-8") as f:
             rows.append(parts)
 
 exact = [r for r in rows if r[4].strip().lower() == query]
-chosen = exact if (exact or exact_only) else [r for r in rows if query in r[4].strip().lower()]
+chosen = exact if exact else [r for r in rows if query in r[4].strip().lower()]
 
 if len(chosen) == 1:
     print(f"OK\t{chosen[0][1]}\t{chosen[0][2]}")
@@ -136,7 +148,7 @@ PY
   fi
 
   if [[ "$require_uuid" -eq 1 ]]; then
-    echo "Error: no UUID or exact label '${ref}' in ${LEDGER_PATH}; delete accepts only a UUID or an exact label." >&2
+    echo "Error: session '${ref}' not found in ${LEDGER_PATH} (codex delete --force requires a UUID)." >&2
     return 2
   fi
 
@@ -144,38 +156,13 @@ PY
   return 0
 }
 
-# Several Claude Code / Antigravity sessions may share one ledger, so writes take a
-# mkdir lock (atomic on every POSIX filesystem; macOS ships no flock).
-ledger_lock() {
-  mkdir -p "$STATE_DIR"
-  local i=0
-  until mkdir "$LEDGER_LOCK" 2>/dev/null; do
-    i=$((i + 1))
-    if [[ "$i" -ge 100 ]]; then
-      echo "Error: ledger lock busy for 10s: ${LEDGER_LOCK} (remove it if no codex-whip run is active)." >&2
-      return 1
-    fi
-    sleep 0.1
-  done
-}
-
-ledger_unlock() {
-  rmdir "$LEDGER_LOCK" 2>/dev/null || true
-}
-
-ledger_remove_unlocked() {
+ledger_remove() {
   local target_id="$1"
   [[ -f "$LEDGER_PATH" ]] || return 0
   local tmp_file
-  tmp_file="$(mktemp "${STATE_DIR}/.sessions.XXXXXX")"
+  tmp_file="$(mktemp /tmp/codex-whip-ledger.XXXXXX)"
   awk -F'\t' -v id="$target_id" '$2 != id' "$LEDGER_PATH" > "$tmp_file" || true
   mv "$tmp_file" "$LEDGER_PATH"
-}
-
-ledger_remove() {
-  ledger_lock || return 1
-  ledger_remove_unlocked "$1" || { ledger_unlock; return 1; }
-  ledger_unlock
 }
 
 ledger_add() {
@@ -184,17 +171,18 @@ ledger_add() {
   local mode="$3"
   local note="$4"
   [[ -n "$sid" ]] || return 0
+  mkdir -p "$STATE_DIR"
   note="$(printf '%s' "$note" | tr '\t\r\n' '   ')"
-  ledger_lock || return 1
-  ledger_remove_unlocked "$sid" || { ledger_unlock; return 1; }
-  printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$sid" "$wdir" "$mode" "$note" >> "$LEDGER_PATH" || { ledger_unlock; return 1; }
-  ledger_unlock
+  ledger_remove "$sid"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$sid" "$wdir" "$mode" "$note" >> "$LEDGER_PATH"
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cd)
       WORKDIR="$2"; WORKDIR_EXPLICIT=1; shift 2 ;;
+    --mode)
+      MODE="$2"; shift 2 ;;
     --model)
       case "$2" in
         sol) MODEL="gpt-6.2-sol" ;;
@@ -206,12 +194,17 @@ while [[ $# -gt 0 ]]; do
       EFFORT="$2"; shift 2 ;;
     --timeout)
       TIMEOUT_SEC="$2"; shift 2 ;;
+    --search)
+      SEARCH=1; shift ;;
     --prompt)
       PROMPT="$2"; shift 2 ;;
     --prompt-file)
       PROMPT_FILE="$2"; shift 2 ;;
     --image)
       IMAGES+=("$2"); shift 2 ;;
+    --allow-path)
+      validate_allow_path "$2"
+      ALLOW_PATHS+=("$2"); shift 2 ;;
     --out)
       OUT_FILE="$2"; shift 2 ;;
     --persist)
@@ -251,6 +244,18 @@ if [[ "$LIST_SESSIONS" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ "$MODE" != "run" && "$MODE" != "review" ]]; then
+  echo "Error: --mode must be 'run' or 'review' (got '${MODE}')." >&2
+  exit 2
+fi
+
+if [[ "$MODE" == "review" ]]; then
+  if [[ "$PERSIST" -eq 1 || "$WORKTREE" -eq 1 || -n "$RESUME_REF" || "$YOLO" -eq 1 ]]; then
+    echo "Error: --mode review is hard-locked read-only & ephemeral (cannot combine with --persist, --worktree, --resume, or --yolo)." >&2
+    exit 2
+  fi
+fi
+
 CODEX_BIN="$(resolve_codex_bin)"
 
 if [[ "$CLEANUP_ALL" -eq 1 ]]; then
@@ -275,7 +280,7 @@ if [[ "$CLEANUP_ALL" -eq 1 ]]; then
 fi
 
 if [[ -n "$DELETE_REF" ]]; then
-  RESOLVED="$(resolve_session_ref "$DELETE_REF" 1 1)"
+  RESOLVED="$(resolve_session_ref "$DELETE_REF" 1)"
   DELETE_ID="${RESOLVED%%$'\t'*}"
   "$CODEX_BIN" delete --force "$DELETE_ID"
   ledger_remove "$DELETE_ID"
@@ -283,7 +288,7 @@ if [[ -n "$DELETE_REF" ]]; then
 fi
 
 if [[ -n "$ARCHIVE_REF" ]]; then
-  RESOLVED="$(resolve_session_ref "$ARCHIVE_REF" 0 1)"
+  RESOLVED="$(resolve_session_ref "$ARCHIVE_REF" 0)"
   ARCHIVE_ID="${RESOLVED%%$'\t'*}"
   "$CODEX_BIN" archive "$ARCHIVE_ID"
   ledger_remove "$ARCHIVE_ID"
@@ -328,26 +333,35 @@ if [[ -n "$RESUME_REF" ]]; then
   if [[ "$WORKDIR_EXPLICIT" -eq 0 && -n "$RECORDED_DIR" && -d "$RECORDED_DIR" ]]; then
     WORKDIR="$RECORDED_DIR"
   fi
-  if [[ "$WORKTREE" -eq 1 ]]; then
-    # `codex exec resume --worktree` would create a NEW worktree; reuse the recorded workdir instead.
-    echo "Warning: --worktree is ignored with --resume; the recorded workdir is reused." >&2
-    WORKTREE=0
+fi
+
+BASELINE_HEAD=""
+if [[ "${#ALLOW_PATHS[@]}" -gt 0 ]]; then
+  if git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    BASELINE_HEAD="$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)"
+  else
+    echo "Error: --allow-path requires --cd to be inside a Git repository: ${WORKDIR}" >&2
+    exit 2
   fi
 fi
 
 RUN_DIR="$(mktemp -d /tmp/codex-whip.XXXXXX)"
 LOG_FILE="${RUN_DIR}/raw.log"
 touch "$LOG_FILE"
-# Shared convenience link for `tail -F`; concurrent runs race on it, so never let it abort a run.
-ln -sfn "$LOG_FILE" "$LATEST_LOG_LINK" 2>/dev/null || true
+ln -sfn "$LOG_FILE" "$LATEST_LOG_LINK"
 
 if [[ -z "$OUT_FILE" ]]; then
   OUT_FILE="${RUN_DIR}/result.json"
 fi
 
+CMD=("$CODEX_BIN")
+if [[ "$SEARCH" -eq 1 ]]; then
+  CMD+=(--search)
+fi
+
 if [[ -n "$RESUME_ID" ]]; then
-  CMD=(
-    "$CODEX_BIN" exec resume
+  CMD+=(
+    exec resume
     --skip-git-repo-check
     -m "$MODEL"
     -c "model_reasoning_effort=\"${EFFORT}\""
@@ -357,16 +371,16 @@ if [[ -n "$RESUME_ID" ]]; then
   for img in "${IMAGES[@]+"${IMAGES[@]}"}"; do
     CMD+=(-i "$img")
   done
+  if [[ "$WORKTREE" -eq 1 ]]; then
+    CMD+=(--worktree)
+  fi
   if [[ "$YOLO" -eq 1 ]]; then
     CMD+=(--dangerously-bypass-approvals-and-sandbox)
-  else
-    # `codex exec resume` has no -s flag; pin the sandbox via config so it matches the original run.
-    CMD+=(-c 'sandbox_mode="workspace-write"')
   fi
   CMD+=("$RESUME_ID" "$PROMPT")
 else
-  CMD=(
-    "$CODEX_BIN" exec
+  CMD+=(
+    exec
     --skip-git-repo-check
     --color never
     -m "$MODEL"
@@ -381,10 +395,12 @@ else
   if [[ "$WORKTREE" -eq 1 ]]; then
     CMD+=(--worktree)
   fi
-  if [[ "$PERSIST" -eq 0 ]]; then
+  if [[ "$MODE" == "review" || "$PERSIST" -eq 0 ]]; then
     CMD+=(--ephemeral)
   fi
-  if [[ "$YOLO" -eq 1 ]]; then
+  if [[ "$MODE" == "review" ]]; then
+    CMD+=(-s read-only)
+  elif [[ "$YOLO" -eq 1 ]]; then
     CMD+=(--dangerously-bypass-approvals-and-sandbox)
   else
     CMD+=(-s workspace-write)
@@ -438,25 +454,93 @@ fi
 CODEX_WORKDIR="$(grep -m1 '^workdir:' "$LOG_FILE" | sed 's/^workdir:[[:space:]]*//' | tr -d '\r' || true)"
 TOKENS_USED="$(awk '/^tokens used$/{if (getline > 0) { gsub(/^[ \t\r]+|[ \t\r]+$/, ""); print; exit }}' "$LOG_FILE" || true)"
 
-if [[ "$PERSIST" -eq 1 && -z "$RESUME_ID" && -z "$SESSION_ID" ]]; then
-  echo "Warning: no 'session id:' line in ${LOG_FILE}; this session was NOT recorded in the ledger." >&2
-fi
 if [[ "$PERSIST" -eq 1 && -z "$RESUME_ID" && -n "$SESSION_ID" ]]; then
   LEDGER_MODE="persist"
   [[ "$WORKTREE" -eq 1 ]] && LEDGER_MODE="worktree"
   ledger_add "$SESSION_ID" "${CODEX_WORKDIR:-$WORKDIR}" "$LEDGER_MODE" "$LABEL"
 fi
 
+SCOPE_STATUS=""
+SCOPE_DETAIL=""
+if [[ "${#ALLOW_PATHS[@]}" -gt 0 && "$RC" -eq 0 ]]; then
+  SCOPE_DIR="${CODEX_WORKDIR:-$WORKDIR}"
+  [[ -d "$SCOPE_DIR" ]] || SCOPE_DIR="$WORKDIR"
+  set +e
+  SCOPE_OUTPUT="$(python3 - "$SCOPE_DIR" "$BASELINE_HEAD" "${ALLOW_PATHS[@]}" <<'PY'
+import subprocess, sys
+
+repo_dir = sys.argv[1]
+baseline_head = sys.argv[2]
+allow = [p.lstrip("./").rstrip("/") for p in sys.argv[3:] if p]
+
+def run_git(args):
+    res = subprocess.run(["git", "-C", repo_dir] + args, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.decode("utf-8", "replace").strip() or "git failed")
+    return res.stdout
+
+try:
+    cur_head = run_git(["rev-parse", "HEAD"]).decode("utf-8").strip()
+    head_moved = bool(baseline_head and cur_head != baseline_head)
+    dirty = set()
+    for args in (
+        ["diff", "--cached", "--name-only", "--no-renames", "-z"],
+        ["diff", "--name-only", "--no-renames", "-z"],
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    ):
+        raw = run_git(args)
+        for item in raw.split(b"\x00"):
+            if item:
+                dirty.add(item.decode("utf-8", "replace").lstrip("./"))
+except Exception as e:
+    print(f"ERROR\t{e}")
+    sys.exit(3)
+
+def is_allowed(path):
+    for ap in allow:
+        if path == ap or path.startswith(ap + "/"):
+            return True
+    return False
+
+violations = sorted(p for p in dirty if not is_allowed(p))
+if head_moved or violations:
+    reasons = []
+    if head_moved:
+        reasons.append(f"HEAD moved ({baseline_head[:8]} -> {cur_head[:8]})")
+    if violations:
+        reasons.append("out_of_scope=" + ",".join(violations))
+    print("VIOLATION\t" + "; ".join(reasons))
+    sys.exit(3)
+
+print("PASS\tchanged=" + (",".join(sorted(dirty)) if dirty else "none"))
+PY
+)"
+  SCOPE_RC=$?
+  set -e
+  SCOPE_STATUS="${SCOPE_OUTPUT%%$'\t'*}"
+  SCOPE_DETAIL="${SCOPE_OUTPUT#*$'\t'}"
+  if [[ "$SCOPE_RC" -ne 0 ]]; then
+    RC=3
+  fi
+fi
+
 echo "codex_exit_code=${RC}"
+echo "codex_mode=${MODE}"
 echo "codex_model=${MODEL} (effort=${EFFORT})"
 echo "codex_duration_sec=${DURATION_SEC}"
 echo "codex_tokens=${TOKENS_USED:-unknown}"
+if [[ "$SEARCH" -eq 1 ]]; then
+  echo "codex_search=enabled"
+fi
 if [[ "$RC" -eq 124 ]]; then
   echo "codex_timeout_sec=${TIMEOUT_SEC}"
 fi
 if [[ "$WORKTREE" -eq 1 ]]; then
   echo "codex_worktree=enabled"
   echo "codex_workdir=${CODEX_WORKDIR:-unknown}"
+fi
+if [[ -n "$SCOPE_STATUS" ]]; then
+  echo "codex_scope_gate=${SCOPE_STATUS} (${SCOPE_DETAIL})"
 fi
 if [[ -n "$RESUME_ID" ]]; then
   echo "codex_session_mode=resumed"
