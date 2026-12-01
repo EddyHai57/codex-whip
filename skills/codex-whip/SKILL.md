@@ -31,6 +31,7 @@ Invoke the fixed script path directly (avoid `$()` or chained shell wrappers so 
 - **Model & Effort**:
   - Default: `--model sol --effort high` (`gpt-6.2-sol`, `high`) — routine coding, refactoring, PR/code review, targeted research.
   - Hard tasks: `--model astra --effort high` (or `xhigh`) (`gpt-6.2-astra`) — complex multi-file debugging, deep root-cause analysis, tricky architecture/algorithms.
+  - **Speed / Fast toggle (`--fast` / `--no-fast` / `--service-tier`)**: by default inherits `~/.codex/config.toml` (`service_tier`). Pass `--fast` (`priority`) for urgent foreground runs or `--no-fast` (`standard`) to save quota on non-urgent background runs.
 - **Live Web Search (`--search`)**: pass `--search` to enable Codex's native live web search tool for research/survey tasks.
 - **Scope Gate (`--allow-path <rel-path>`)**: repeatable repo-relative file/directory prefix (e.g. `--allow-path src/auth --allow-path tests/auth_test.py`). After Codex finishes, the wrapper checks Git staged + unstaged + untracked paths and `HEAD` stability; any out-of-scope edit or unauthorized commit prints `codex_scope_gate=VIOLATION` and exits `3` (preserving diff for inspection).
 - **Worktree isolation (`--worktree`)**: for large/risky refactors or background writes inside a Git repo, pass `--worktree` (implies `--persist`). Inspect `git -C <codex_workdir> diff` before landing changes, then clean up with `--delete`.

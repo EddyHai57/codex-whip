@@ -30,6 +30,7 @@ WORKDIR_EXPLICIT=0
 MODE="run"
 MODEL="${CODEX_WHIP_DEFAULT_MODEL:-gpt-6.2-sol}"
 EFFORT="${CODEX_WHIP_DEFAULT_EFFORT:-high}"
+SERVICE_TIER="${CODEX_WHIP_SERVICE_TIER:-}"
 TIMEOUT_SEC="${CODEX_WHIP_TIMEOUT:-600}"
 SEARCH=0
 YOLO=0
@@ -54,6 +55,9 @@ Usage: run_codex.sh [OPTIONS]
   --mode <run|review>       Execution mode: run (default, workspace-write) | review (hard-locked read-only + ephemeral)
   --model <name>            sol | astra | exact model id (default: gpt-6.2-sol)
   --effort <level>          low | medium | high | xhigh (default: high)
+  --fast                    Force Fast / priority service tier (-c service_tier="priority")
+  --no-fast                 Disable Fast mode (-c service_tier="standard")
+  --service-tier <tier>     Explicit service_tier override (priority | fast | standard | flex | inherit)
   --timeout <sec>           Kill run after N seconds, exit 124 (default: 600; 0 = no limit)
   --search                  Enable Codex native live web search (--search)
   --prompt <text>           Inline prompt text
@@ -77,6 +81,7 @@ Environment variables:
   CODEX_WHIP_HOME           Directory for sessions.tsv ledger (default: ~/.codex-whip)
   CODEX_WHIP_DEFAULT_MODEL  Default model id (default: gpt-6.2-sol)
   CODEX_WHIP_DEFAULT_EFFORT Default reasoning effort (default: high)
+  CODEX_WHIP_SERVICE_TIER   Default service_tier override (empty = inherit ~/.codex/config.toml)
   CODEX_WHIP_TIMEOUT        Default timeout in seconds (default: 600)
 EOF
 }
@@ -192,6 +197,13 @@ while [[ $# -gt 0 ]]; do
       shift 2 ;;
     --effort)
       EFFORT="$2"; shift 2 ;;
+    --fast)
+      SERVICE_TIER="priority"; shift ;;
+    --no-fast)
+      SERVICE_TIER="standard"; shift ;;
+    --service-tier)
+      if [[ "$2" == "inherit" ]]; then SERVICE_TIER=""; else SERVICE_TIER="$2"; fi
+      shift 2 ;;
     --timeout)
       TIMEOUT_SEC="$2"; shift 2 ;;
     --search)
@@ -368,6 +380,9 @@ if [[ -n "$RESUME_ID" ]]; then
     --output-schema "$SCHEMA_PATH"
     -o "$OUT_FILE"
   )
+  if [[ -n "$SERVICE_TIER" ]]; then
+    CMD+=(-c "service_tier=\"${SERVICE_TIER}\"")
+  fi
   for img in "${IMAGES[@]+"${IMAGES[@]}"}"; do
     CMD+=(-i "$img")
   done
@@ -389,6 +404,9 @@ else
     --output-schema "$SCHEMA_PATH"
     -o "$OUT_FILE"
   )
+  if [[ -n "$SERVICE_TIER" ]]; then
+    CMD+=(-c "service_tier=\"${SERVICE_TIER}\"")
+  fi
   for img in "${IMAGES[@]+"${IMAGES[@]}"}"; do
     CMD+=(-i "$img")
   done
@@ -526,7 +544,7 @@ fi
 
 echo "codex_exit_code=${RC}"
 echo "codex_mode=${MODE}"
-echo "codex_model=${MODEL} (effort=${EFFORT})"
+echo "codex_model=${MODEL} (effort=${EFFORT}, tier=${SERVICE_TIER:-inherit})"
 echo "codex_duration_sec=${DURATION_SEC}"
 echo "codex_tokens=${TOKENS_USED:-unknown}"
 if [[ "$SEARCH" -eq 1 ]]; then

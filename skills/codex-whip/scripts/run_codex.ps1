@@ -6,6 +6,9 @@ param(
     [string]$Model = $(if ($env:CODEX_WHIP_DEFAULT_MODEL) { $env:CODEX_WHIP_DEFAULT_MODEL } else { "gpt-6.2-sol" }),
     [ValidateSet("low", "medium", "high", "xhigh")]
     [string]$Effort = $(if ($env:CODEX_WHIP_DEFAULT_EFFORT) { $env:CODEX_WHIP_DEFAULT_EFFORT } else { "high" }),
+    [switch]$Fast,
+    [switch]$NoFast,
+    [string]$ServiceTier = $(if ($env:CODEX_WHIP_SERVICE_TIER) { $env:CODEX_WHIP_SERVICE_TIER } else { "" }),
     [int]$Timeout = $(if ($env:CODEX_WHIP_TIMEOUT) { [int]$env:CODEX_WHIP_TIMEOUT } else { 600 }),
     [switch]$Search,
     [string]$Prompt = "",
@@ -40,6 +43,10 @@ switch ($Model) {
     "astra" { $Model = "gpt-6.2-astra" }
 }
 if ($Worktree) { $Persist = $true }
+if ($Fast -and $NoFast) { Write-Error "Cannot specify both -Fast and -NoFast."; exit 2 }
+if ($Fast) { $ServiceTier = "priority" }
+elseif ($NoFast) { $ServiceTier = "standard" }
+elseif ($ServiceTier -eq "inherit") { $ServiceTier = "" }
 
 if ($Mode -eq "review" -and ($Persist -or $Worktree -or $Resume -or $Yolo)) {
     Write-Error "Mode 'review' is hard-locked read-only & ephemeral (cannot combine with -Persist, -Worktree, -Resume, or -Yolo)."
@@ -220,12 +227,14 @@ $CmdArgs = @()
 if ($Search) { $CmdArgs += "--search" }
 if ($ResumeId) {
     $CmdArgs += @("exec", "resume", "--skip-git-repo-check", "-m", $Model, "-c", "model_reasoning_effort=`"$Effort`"", "--output-schema", $SchemaPath, "-o", $OutFile)
+    if ($ServiceTier) { $CmdArgs += @("-c", "service_tier=`"$ServiceTier`"") }
     foreach ($img in $Image) { $CmdArgs += @("-i", $img) }
     if ($Worktree) { $CmdArgs += "--worktree" }
     if ($Yolo) { $CmdArgs += "--dangerously-bypass-approvals-and-sandbox" }
     $CmdArgs += @($ResumeId, $Prompt)
 } else {
     $CmdArgs += @("exec", "--skip-git-repo-check", "--color", "never", "-m", $Model, "-c", "model_reasoning_effort=`"$Effort`"", "--cd", $Cd, "--output-schema", $SchemaPath, "-o", $OutFile)
+    if ($ServiceTier) { $CmdArgs += @("-c", "service_tier=`"$ServiceTier`"") }
     foreach ($img in $Image) { $CmdArgs += @("-i", $img) }
     if ($Worktree) { $CmdArgs += "--worktree" }
     if ($Mode -eq "review" -or -not $Persist) { $CmdArgs += "--ephemeral" }
@@ -326,7 +335,7 @@ if ($AllowPath.Count -gt 0 -and $RC -eq 0) {
 
 Write-Output "codex_exit_code=$RC"
 Write-Output "codex_mode=$Mode"
-Write-Output "codex_model=$Model (effort=$Effort)"
+Write-Output "codex_model=$Model (effort=$Effort, tier=$(if ($ServiceTier) { $ServiceTier } else { 'inherit' }))"
 Write-Output "codex_duration_sec=$Duration"
 Write-Output "codex_tokens=$TokensUsed"
 if ($Search) { Write-Output "codex_search=enabled" }
