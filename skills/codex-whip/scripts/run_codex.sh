@@ -46,6 +46,7 @@ PROMPT=""
 PROMPT_FILE=""
 OUT_FILE=""
 IMAGES=()
+CONTEXT_FILES=()
 ALLOW_PATHS=()
 
 usage() {
@@ -62,8 +63,9 @@ Usage: run_codex.sh [OPTIONS]
   --search                  Enable Codex native live web search (--search)
   --prompt <text>           Inline prompt text
   --prompt-file <path>      Read prompt from file (preferred for structured briefs)
+  --context-file <path>     Existing plan/spec/doc path for Codex to read from disk (repeatable; keeps brief thin)
   --image <path>            Attach an image file (repeatable)
-  --allow-path <rel-path>   Allowed repo-relative file/dir prefix (repeatable; enables Git Scope Gate, exit 3 on violation)
+  --allow-path <rel-path>   Allowed repo-relative file/dir prefix (repeatable; baseline-diff Git Scope Gate, exit 3 on violation)
   --out <path>              Write final JSON message to this path
   --persist                 Persist session so it can be resumed within the same milestone
   --label <name>            Human-readable name recorded in sessions.tsv for persisted sessions
@@ -212,6 +214,8 @@ while [[ $# -gt 0 ]]; do
       PROMPT="$2"; shift 2 ;;
     --prompt-file)
       PROMPT_FILE="$2"; shift 2 ;;
+    --context-file)
+      CONTEXT_FILES+=("$2"); shift 2 ;;
     --image)
       IMAGES+=("$2"); shift 2 ;;
     --allow-path)
@@ -347,20 +351,107 @@ if [[ -n "$RESUME_REF" ]]; then
   fi
 fi
 
-BASELINE_HEAD=""
-if [[ "${#ALLOW_PATHS[@]}" -gt 0 ]]; then
-  if git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    BASELINE_HEAD="$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)"
-  else
-    echo "Error: --allow-path requires --cd to be inside a Git repository: ${WORKDIR}" >&2
-    exit 2
-  fi
+if [[ "${#CONTEXT_FILES[@]}" -gt 0 ]]; then
+  CTX_HEADER="[Context Files — read these directly from disk before acting; not pasted inline]"
+  for cf in "${CONTEXT_FILES[@]}"; do
+    if [[ -f "$cf" ]]; then
+      CTX_HEADER+=$'\n'"- ${cf}"
+    elif [[ "$cf" != /* && -f "${WORKDIR}/${cf}" ]]; then
+      CTX_HEADER+=$'\n'"- ${cf}"
+    else
+      echo "Error: context file not found: $cf" >&2
+      exit 2
+    fi
+  done
+  PROMPT="${CTX_HEADER}"$'\n'"---"$'\n'"${PROMPT}"
 fi
 
 RUN_DIR="$(mktemp -d /tmp/codex-whip.XXXXXX)"
 LOG_FILE="${RUN_DIR}/raw.log"
 touch "$LOG_FILE"
 ln -sfn "$LOG_FILE" "$LATEST_LOG_LINK"
+
+LABEL_LOG_LINK=""
+RAW_LOG_TAG="$LABEL"
+if [[ "$RAW_LOG_TAG" == "-" && -n "$RESUME_REF" ]]; then
+  RAW_LOG_TAG="$RESUME_REF"
+fi
+if [[ -n "$RAW_LOG_TAG" && "$RAW_LOG_TAG" != "-" ]]; then
+  SAFE_LOG_TAG="$(printf '%s' "$RAW_LOG_TAG" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-48)"
+  if [[ -n "$SAFE_LOG_TAG" ]]; then
+    LABEL_LOG_LINK="/tmp/codex-whip-${SAFE_LOG_TAG}.log"
+    ln -sfn "$LOG_FILE" "$LABEL_LOG_LINK"
+  fi
+fi
+
+BASELINE_HEAD=""
+BASELINE_SNAPSHOT=""
+if [[ "${#ALLOW_PATHS[@]}" -gt 0 ]]; then
+  if git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    BASELINE_HEAD="$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)"
+    if [[ "$WORKTREE" -eq 0 ]]; then
+      BASELINE_SNAPSHOT="${RUN_DIR}/scope_baseline.json"
+      python3 - "$WORKDIR" "$BASELINE_SNAPSHOT" <<'PY'
+import hashlib, json, os, subprocess, sys
+
+repo_dir, out_path = sys.argv[1], sys.argv[2]
+
+def run_git(args):
+    res = subprocess.run(["git", "-C", repo_dir] + args, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.decode("utf-8", "replace").strip() or "git failed")
+    return res.stdout
+
+def split_z(raw):
+    return [item.decode("utf-8", "replace").lstrip("./") for item in raw.split(b"\x00") if item]
+
+cached = set(split_z(run_git(["diff", "--cached", "--name-only", "--no-renames", "-z"])))
+unstaged = set(split_z(run_git(["diff", "--name-only", "--no-renames", "-z"])))
+untracked = set(split_z(run_git(["ls-files", "--others", "--exclude-standard", "-z"])))
+dirty = cached | unstaged | untracked
+
+staged_oids = {}
+if cached:
+    raw = run_git(["ls-files", "--stage", "-z", "--"] + sorted(cached))
+    for entry in raw.split(b"\x00"):
+        if not entry or b"\t" not in entry:
+            continue
+        meta, p = entry.split(b"\t", 1)
+        parts = meta.decode("utf-8", "replace").split()
+        if len(parts) >= 2:
+            staged_oids[p.decode("utf-8", "replace").lstrip("./")] = parts[1]
+
+def wt_fp(rel_path):
+    full = os.path.join(repo_dir, rel_path)
+    if not os.path.lexists(full):
+        return ["missing", None]
+    if os.path.islink(full):
+        return ["symlink", os.readlink(full)]
+    if os.path.isfile(full):
+        h = hashlib.sha256()
+        with open(full, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return ["file", h.hexdigest()]
+    return ["other", None]
+
+snapshot = {}
+for p in sorted(dirty):
+    if p in cached:
+        st = staged_oids.get(p, "staged_deleted")
+    else:
+        st = None
+    snapshot[p] = [st, wt_fp(p)]
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(snapshot, f)
+PY
+    fi
+  else
+    echo "Error: --allow-path requires --cd to be inside a Git repository: ${WORKDIR}" >&2
+    exit 2
+  fi
+fi
 
 if [[ -z "$OUT_FILE" ]]; then
   OUT_FILE="${RUN_DIR}/result.json"
@@ -484,12 +575,13 @@ if [[ "${#ALLOW_PATHS[@]}" -gt 0 && "$RC" -eq 0 ]]; then
   SCOPE_DIR="${CODEX_WORKDIR:-$WORKDIR}"
   [[ -d "$SCOPE_DIR" ]] || SCOPE_DIR="$WORKDIR"
   set +e
-  SCOPE_OUTPUT="$(python3 - "$SCOPE_DIR" "$BASELINE_HEAD" "${ALLOW_PATHS[@]}" <<'PY'
-import subprocess, sys
+  SCOPE_OUTPUT="$(python3 - "$SCOPE_DIR" "$BASELINE_HEAD" "${BASELINE_SNAPSHOT:-}" "${ALLOW_PATHS[@]}" <<'PY'
+import hashlib, json, os, subprocess, sys
 
 repo_dir = sys.argv[1]
 baseline_head = sys.argv[2]
-allow = [p.lstrip("./").rstrip("/") for p in sys.argv[3:] if p]
+baseline_path = sys.argv[3]
+allow = [p.lstrip("./").rstrip("/") for p in sys.argv[4:] if p]
 
 def run_git(args):
     res = subprocess.run(["git", "-C", repo_dir] + args, capture_output=True)
@@ -497,22 +589,57 @@ def run_git(args):
         raise RuntimeError(res.stderr.decode("utf-8", "replace").strip() or "git failed")
     return res.stdout
 
+def split_z(raw):
+    return [item.decode("utf-8", "replace").lstrip("./") for item in raw.split(b"\x00") if item]
+
+def wt_fp(rel_path):
+    full = os.path.join(repo_dir, rel_path)
+    if not os.path.lexists(full):
+        return ["missing", None]
+    if os.path.islink(full):
+        return ["symlink", os.readlink(full)]
+    if os.path.isfile(full):
+        h = hashlib.sha256()
+        with open(full, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return ["file", h.hexdigest()]
+    return ["other", None]
+
 try:
+    pre = {}
+    if baseline_path and os.path.isfile(baseline_path):
+        with open(baseline_path, "r", encoding="utf-8") as f:
+            pre = json.load(f)
+
     cur_head = run_git(["rev-parse", "HEAD"]).decode("utf-8").strip()
     head_moved = bool(baseline_head and cur_head != baseline_head)
-    dirty = set()
-    for args in (
-        ["diff", "--cached", "--name-only", "--no-renames", "-z"],
-        ["diff", "--name-only", "--no-renames", "-z"],
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-    ):
-        raw = run_git(args)
-        for item in raw.split(b"\x00"):
-            if item:
-                dirty.add(item.decode("utf-8", "replace").lstrip("./"))
+
+    cached = set(split_z(run_git(["diff", "--cached", "--name-only", "--no-renames", "-z"])))
+    unstaged = set(split_z(run_git(["diff", "--name-only", "--no-renames", "-z"])))
+    untracked = set(split_z(run_git(["ls-files", "--others", "--exclude-standard", "-z"])))
+    dirty = cached | unstaged | untracked
+
+    staged_oids = {}
+    if cached:
+        raw = run_git(["ls-files", "--stage", "-z", "--"] + sorted(cached))
+        for entry in raw.split(b"\x00"):
+            if not entry or b"\t" not in entry:
+                continue
+            meta, p = entry.split(b"\t", 1)
+            parts = meta.decode("utf-8", "replace").split()
+            if len(parts) >= 2:
+                staged_oids[p.decode("utf-8", "replace").lstrip("./")] = parts[1]
+
+    post = {}
+    for p in sorted(dirty):
+        st = staged_oids.get(p, "staged_deleted") if p in cached else None
+        post[p] = [st, wt_fp(p)]
 except Exception as e:
     print(f"ERROR\t{e}")
     sys.exit(3)
+
+changed = sorted(p for p in (set(pre.keys()) | set(post.keys())) if pre.get(p) != post.get(p))
 
 def is_allowed(path):
     for ap in allow:
@@ -520,7 +647,7 @@ def is_allowed(path):
             return True
     return False
 
-violations = sorted(p for p in dirty if not is_allowed(p))
+violations = sorted(p for p in changed if not is_allowed(p))
 if head_moved or violations:
     reasons = []
     if head_moved:
@@ -530,7 +657,7 @@ if head_moved or violations:
     print("VIOLATION\t" + "; ".join(reasons))
     sys.exit(3)
 
-print("PASS\tchanged=" + (",".join(sorted(dirty)) if dirty else "none"))
+print("PASS\tchanged=" + (",".join(changed) if changed else "none"))
 PY
 )"
   SCOPE_RC=$?
@@ -572,6 +699,9 @@ if [[ "$PERSIST" -eq 1 && -z "$RESUME_ID" && "$LABEL" != "-" ]]; then
   echo "codex_label=${LABEL}"
 fi
 echo "codex_log=${LOG_FILE}"
+if [[ -n "$LABEL_LOG_LINK" ]]; then
+  echo "codex_label_log=${LABEL_LOG_LINK}"
+fi
 echo "codex_result=${OUT_FILE}"
 echo "--- RESULT ---"
 

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Cd = (Get-Location).Path,
     [ValidateSet("run", "review")]
@@ -13,6 +13,7 @@ param(
     [switch]$Search,
     [string]$Prompt = "",
     [string]$PromptFile = "",
+    [string[]]$ContextFile = @(),
     [string[]]$Image = @(),
     [string[]]$AllowPath = @(),
     [string]$Out = "",
@@ -198,6 +199,51 @@ foreach ($img in $Image) {
     if (-not (Test-Path $img)) { throw "Image file not found: $img" }
 }
 
+function Get-DirtyFingerprints([string]$RepoDir) {
+    $cached = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($f in (& git -C $RepoDir diff --cached --name-only --no-renames 2>$null)) {
+        $norm = ($f.Trim() -replace '\\', '/').TrimStart('./')
+        if ($norm) { [void]$cached.Add($norm) }
+    }
+    $dirty = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($f in $cached) { [void]$dirty.Add($f) }
+    foreach ($gitArgs in @(
+        @("diff", "--name-only", "--no-renames"),
+        @("ls-files", "--others", "--exclude-standard")
+    )) {
+        foreach ($f in (& git -C $RepoDir @gitArgs 2>$null)) {
+            $norm = ($f.Trim() -replace '\\', '/').TrimStart('./')
+            if ($norm) { [void]$dirty.Add($norm) }
+        }
+    }
+    $stagedOids = @{}
+    if ($cached.Count -gt 0) {
+        $cachedArr = @($cached | Sort-Object)
+        foreach ($line in (& git -C $RepoDir ls-files --stage -- @cachedArr 2>$null)) {
+            if ($line -match '^\S+\s+(\S+)\s+\S+\t(.+)$') {
+                $pNorm = ($Matches[2].Trim() -replace '\\', '/').TrimStart('./')
+                $stagedOids[$pNorm] = $Matches[1]
+            }
+        }
+    }
+    $fp = @{}
+    foreach ($p in ($dirty | Sort-Object)) {
+        $st = if ($cached.Contains($p)) { if ($stagedOids.ContainsKey($p)) { $stagedOids[$p] } else { "staged_deleted" } } else { "" }
+        $full = Join-Path $RepoDir ($p -replace '/', [IO.Path]::DirectorySeparatorChar)
+        $wt = "missing"
+        if (Test-Path -LiteralPath $full) {
+            $item = Get-Item -LiteralPath $full -Force
+            if ($item.PSIsContainer) {
+                $wt = "dir"
+            } else {
+                $wt = "file:" + (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash
+            }
+        }
+        $fp[$p] = "$st|$wt"
+    }
+    return $fp
+}
+
 $ResumeId = ""
 if ($Resume) {
     $res = Resolve-SessionRef -Ref $Resume -RequireUuid $false
@@ -207,14 +253,17 @@ if ($Resume) {
     }
 }
 
-$BaselineHead = ""
-if ($AllowPath.Count -gt 0) {
-    $null = & git -C $Cd rev-parse --is-inside-work-tree 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "-AllowPath requires -Cd to be inside a Git repository: $Cd"
-        exit 2
+if ($ContextFile.Count -gt 0) {
+    $ctxLines = @("[Context Files — read these directly from disk before acting; not pasted inline]")
+    foreach ($cf in $ContextFile) {
+        $relCandidate = Join-Path $Cd $cf
+        if ((Test-Path -LiteralPath $cf -PathType Leaf) -or ((-not [IO.Path]::IsPathRooted($cf)) -and (Test-Path -LiteralPath $relCandidate -PathType Leaf))) {
+            $ctxLines += "- $cf"
+        } else {
+            throw "Context file not found: $cf"
+        }
     }
-    $BaselineHead = (& git -C $Cd rev-parse HEAD 2>$null | Out-String).Trim()
+    $Prompt = ($ctxLines -join "`n") + "`n---`n" + $Prompt
 }
 
 $RunId = [guid]::NewGuid().ToString("N").Substring(0, 8)
@@ -222,6 +271,28 @@ $RunDir = Join-Path $env:TEMP "codex-whip-$RunId"
 New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
 $LogFile = Join-Path $RunDir "raw.log"
 $OutFile = if ($Out) { $Out } else { Join-Path $RunDir "result.json" }
+
+$LabelLogPath = ""
+$rawTag = if ($Label -ne "-") { $Label } elseif ($Resume) { $Resume } else { "" }
+if ($rawTag) {
+    $safeTag = ($rawTag -replace '[^A-Za-z0-9._-]', '-').Trim('-')
+    if ($safeTag.Length -gt 48) { $safeTag = $safeTag.Substring(0, 48) }
+    if ($safeTag) { $LabelLogPath = Join-Path $env:TEMP "codex-whip-$safeTag.log" }
+}
+
+$BaselineHead = ""
+$PreFingerprints = @{}
+if ($AllowPath.Count -gt 0) {
+    $null = & git -C $Cd rev-parse --is-inside-work-tree 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "-AllowPath requires -Cd to be inside a Git repository: $Cd"
+        exit 2
+    }
+    $BaselineHead = (& git -C $Cd rev-parse HEAD 2>$null | Out-String).Trim()
+    if (-not $Worktree) {
+        $PreFingerprints = Get-DirtyFingerprints -RepoDir $Cd
+    }
+}
 
 $CmdArgs = @()
 if ($Search) { $CmdArgs += "--search" }
@@ -281,6 +352,7 @@ $combined = $stdOutTask.GetAwaiter().GetResult() + "`n" + $stdErrTask.GetAwaiter
 if ($timedOut) { $combined += "`n[codex-whip] TIMEOUT after ${Timeout}s; process tree terminated.`n" }
 Set-Content -Path $LogFile -Value $combined -Encoding UTF8
 Set-Content -Path $LatestLogPath -Value $combined -Encoding UTF8
+if ($LabelLogPath) { Set-Content -Path $LabelLogPath -Value $combined -Encoding UTF8 }
 
 $RC = if ($timedOut) { 124 } else { $proc.ExitCode }
 $Duration = [int]((Get-Date) - $Start).TotalSeconds
@@ -300,20 +372,19 @@ if ($AllowPath.Count -gt 0 -and $RC -eq 0) {
     $ScopeDir = if ($CodexWorkdir -and (Test-Path $CodexWorkdir)) { $CodexWorkdir } else { $Cd }
     $curHead = (& git -C $ScopeDir rev-parse HEAD 2>$null | Out-String).Trim()
     $headMoved = ($BaselineHead -and ($curHead -ne $BaselineHead))
-    $dirty = New-Object 'System.Collections.Generic.HashSet[string]'
-    foreach ($gitArgs in @(
-        @("diff", "--cached", "--name-only", "--no-renames"),
-        @("diff", "--name-only", "--no-renames"),
-        @("ls-files", "--others", "--exclude-standard")
-    )) {
-        foreach ($f in (& git -C $ScopeDir @gitArgs 2>$null)) {
-            $norm = ($f.Trim() -replace '\\', '/').TrimStart('./')
-            if ($norm) { [void]$dirty.Add($norm) }
-        }
+    $postFp = Get-DirtyFingerprints -RepoDir $ScopeDir
+    $allKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($k in $PreFingerprints.Keys) { [void]$allKeys.Add($k) }
+    foreach ($k in $postFp.Keys) { [void]$allKeys.Add($k) }
+    $changed = @()
+    foreach ($k in ($allKeys | Sort-Object)) {
+        $preVal = if ($PreFingerprints.ContainsKey($k)) { $PreFingerprints[$k] } else { $null }
+        $postVal = if ($postFp.ContainsKey($k)) { $postFp[$k] } else { $null }
+        if ($preVal -ne $postVal) { $changed += $k }
     }
     $normAllow = @($AllowPath | ForEach-Object { ($_ -replace '\\', '/').TrimStart('./').TrimEnd('/') })
     $violations = @()
-    foreach ($d in $dirty) {
+    foreach ($d in $changed) {
         $ok = $false
         foreach ($ap in $normAllow) {
             if ($d -eq $ap -or $d.StartsWith("$ap/")) { $ok = $true; break }
@@ -329,7 +400,7 @@ if ($AllowPath.Count -gt 0 -and $RC -eq 0) {
         $RC = 3
     } else {
         $ScopeStatus = "PASS"
-        $ScopeDetail = "changed=$(if ($dirty.Count -gt 0) { ($dirty | Sort-Object) -join ',' } else { 'none' })"
+        $ScopeDetail = "changed=$(if ($changed.Count -gt 0) { ($changed | Sort-Object) -join ',' } else { 'none' })"
     }
 }
 
@@ -350,6 +421,7 @@ Write-Output "codex_session_mode=$modeOut"
 Write-Output "codex_session_id=$SessionId"
 if ($Persist -and -not $ResumeId -and $Label -ne "-") { Write-Output "codex_label=$Label" }
 Write-Output "codex_log=$LogFile"
+if ($LabelLogPath) { Write-Output "codex_label_log=$LabelLogPath" }
 Write-Output "codex_result=$OutFile"
 Write-Output "--- RESULT ---"
 

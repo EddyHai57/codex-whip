@@ -33,7 +33,8 @@ Invoke the fixed script path directly (avoid `$()` or chained shell wrappers so 
   - Hard tasks: `--model astra --effort high` (or `xhigh`) (`gpt-6.2-astra`) — complex multi-file debugging, deep root-cause analysis, tricky architecture/algorithms.
   - **Speed / Fast toggle (`--fast` / `--no-fast` / `--service-tier`)**: by default inherits `~/.codex/config.toml` (`service_tier`). Pass `--fast` (`priority`) for urgent foreground runs or `--no-fast` (`standard`) to save quota on non-urgent background runs.
 - **Live Web Search (`--search`)**: pass `--search` to enable Codex's native live web search tool for research/survey tasks.
-- **Scope Gate (`--allow-path <rel-path>`)**: repeatable repo-relative file/directory prefix (e.g. `--allow-path src/auth --allow-path tests/auth_test.py`). After Codex finishes, the wrapper checks Git staged + unstaged + untracked paths and `HEAD` stability; any out-of-scope edit or unauthorized commit prints `codex_scope_gate=VIOLATION` and exits `3` (preserving diff for inspection).
+- **Context File Pointers (`--context-file <path>`)**: repeatable path to an existing plan, design doc, or reference file. The wrapper validates each path exists and prepends a pointer header so Codex reads them directly from disk instead of forcing you to copy prose into the brief.
+- **Scope Gate (`--allow-path <rel-path>`)**: repeatable repo-relative file/directory prefix (e.g. `--allow-path src/auth --allow-path tests/auth_test.py`). Captures a pre-run fingerprint of any already-dirty files and only audits paths newly created or modified during this run (plus `HEAD` stability); any out-of-scope change or unauthorized commit prints `codex_scope_gate=VIOLATION` and exits `3` (preserving diff for inspection).
 - **Worktree isolation (`--worktree`)**: for large/risky refactors or background writes inside a Git repo, pass `--worktree` (implies `--persist`). Inspect `git -C <codex_workdir> diff` before landing changes, then clean up with `--delete`.
 - **Timeout (`--timeout <sec>`)**: defaults to `600` seconds (exits `124` on timeout and kills the process group cleanly). Pass `0` to disable or a higher value for long builds.
 
@@ -52,7 +53,12 @@ State is stored outside the repo in `~/.codex-whip/sessions.tsv` (shared automat
 
 ## 4. Prepare a Structured Brief (Never Send Vague One-Liners)
 
-Write the brief to a temporary file (e.g. `/tmp/codex-brief.md` or `$env:TEMP\codex-brief.md`) containing:
+**Thin, Pointer-First Rule (prevents long-turn SSE stream resets):**
+- Target **<= 50 lines** per brief. **Never copy** an existing `plan.md`, design doc, or code verbatim into the brief — pass them via repeatable `--context-file <path>` so Codex reads them directly from disk.
+- Always include `<label>` in the brief filename (e.g. `/tmp/codex-brief-<label>.md` or `$env:TEMP\codex-brief-<label>.md`, never bare `/tmp/codex-brief.md`) so parallel conversations never clobber each other.
+- If a brand-new spec has no existing file and must exceed ~60 lines, write it in short chunks (`write_file` + `Append=true`) so no single generation turn runs > 30s.
+
+Write the brief containing only:
 1. **Mode**:
    - `READ-ONLY ANALYSIS / REVIEW`: explicitly state *"Do NOT modify, create, or delete any repository files."* (For long analysis, give a temp `.md` report path for detailed `file:line` evidence and cite it in `evidence_refs`.)
    - `IMPLEMENT`: name exact in-scope files/modules and *"Do NOT run `git commit` or `git push`."*
@@ -77,16 +83,17 @@ Choose dispatch mode so the user never sits idle unnecessarily:
   2. **No concurrent `--resume` on the same session**: never dispatch a second `--resume` to a `--label` / UUID that already has a background run in flight; start a separate session if parallel runs are needed.
 
 ```bash
-# Start a named milestone session with Scope Gate & optional images
+# Start a named milestone session with Context Pointers & Scope Gate
 run_codex.sh \
   --cd /path/to/repo \
   --model sol \
   --effort high \
   --persist \
   --label "feature-x" \
+  --context-file docs/plan.md \
   --allow-path src/feature_x \
   --allow-path tests/test_feature_x.py \
-  --prompt-file /tmp/codex-brief.md
+  --prompt-file /tmp/codex-brief-feature-x.md
 
 # Hard-locked read-only independent review
 run_codex.sh \
@@ -94,7 +101,7 @@ run_codex.sh \
   --mode review \
   --model sol \
   --effort high \
-  --prompt-file /tmp/codex-review-brief.md
+  --prompt-file /tmp/codex-brief-review-feature-x.md
 
 # Live web research with Codex
 run_codex.sh \
@@ -103,14 +110,14 @@ run_codex.sh \
   --search \
   --model sol \
   --effort high \
-  --prompt-file /tmp/codex-research-brief.md
+  --prompt-file /tmp/codex-brief-research-topic.md
 
 # Resume by name (auto-restores recorded workdir)
 run_codex.sh \
   --model sol \
   --effort high \
   --resume "feature-x" \
-  --prompt-file /tmp/codex-brief.md
+  --prompt-file /tmp/codex-brief-feature-x-r2.md
 
 # Open interactively in Terminal (or add --copy for clipboard)
 open_codex.sh --session "feature-x"
@@ -118,7 +125,7 @@ open_codex.sh --session "feature-x"
 
 Runtime notes:
 - Do not run `--resume` while the user is actively typing inside that same interactive session.
-- Live monitoring: users can watch raw Codex logs in a side terminal via `tail -F /tmp/codex-whip-latest.log` (macOS/Linux) or `Get-Content "$env:TEMP\codex-whip-latest.log" -Wait` (Windows).
+- Live monitoring: watch a specific named task via `tail -F /tmp/codex-whip-<label>.log` (printed as `codex_label_log`, safe for parallel chats) or the latest run via `tail -F /tmp/codex-whip-latest.log` (Windows: `Get-Content "$env:TEMP\codex-whip-<label>.log" -Wait` or `codex-whip-latest.log`).
 - Forward any user-attached images directly via repeatable `--image <path>` flags.
 - `run_codex.sh` prints `codex_duration_sec` and `codex_tokens` on every run for cost visibility.
 

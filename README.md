@@ -42,7 +42,9 @@ flowchart LR
 
 - **Default Auto-Routing (Toggleable Plugin)**: Ships as a native **Antigravity Plugin** (`plugin.json` + ~14-line `rules/AGENTS.md` + `skills/codex-whip/SKILL.md`), **enabled by default** so Antigravity automatically delegates substantial implementation, heavy research, and independent reviews to Codex once plans are clear — and you can flip it ON/OFF anytime in **Antigravity Settings → Plugins**.
 - **Hard-Locked `--mode review` & Live `--search`**: `--mode review` physically locks `-s read-only --ephemeral` (refusing write/persist flags) so independent reviews can never modify files; `--search` enables Codex's native live web search.
-- **Git Scope Gate (`--allow-path`)**: Pass repeatable repo-relative file/directory prefixes; after Codex finishes, the wrapper verifies staged + unstaged + untracked Git paths and checks `HEAD` hasn't moved — failing with exit code `3` and `codex_scope_gate=VIOLATION` on any out-of-scope touch.
+- **Pointer-First Thin Briefs (`--context-file`)**: Pass existing `plan.md` / design docs via repeatable `--context-file <path>` instead of copying thousands of words into a single tool call — preventing 90–110s proxy SSE stream resets while letting Codex read files directly from disk.
+- **Dirty-Repo Safe Git Scope Gate (`--allow-path`)**: Pass repeatable repo-relative file/directory prefixes; the wrapper fingerprints pre-existing dirty files before launch and only audits paths newly created or modified during this run (plus `HEAD` stability) — failing with exit code `3` and `codex_scope_gate=VIOLATION` on any out-of-scope touch without false positives on dirty working trees.
+- **Parallel-Safe Live Logs**: Every named run exposes an isolated symlink `/tmp/codex-whip-<label>.log` alongside `/tmp/codex-whip-latest.log`, so multiple side terminals can `tail -F` parallel Codex tasks without clobbering each other.
 - **Context-Pollution Proof**: Raw Codex stdout/stderr streams to `/tmp/codex-whip-latest.log` (watch live in a side terminal via `tail -F`), while your main agent receives **only** a strict 6-field JSON receipt (`status`, `summary`, `files_changed`, `checks`, `evidence_refs`, `risks_or_open_questions`).
 - **Dual-Orchestrator Shared Ledger**: Antigravity and Claude Code share `~/.codex-whip/sessions.tsv`. Start a named milestone (`--label auth-v2`) in Antigravity, switch to Claude Code, and resume `"auth-v2"` by name — no UUID copy-pasting.
 - **Safe Isolation (`--worktree`) & Non-Blocking Background Dispatch**: Run quick tasks synchronously, or fire long jobs in native background mode (Antigravity `WaitMsBeforeAsync: 500` / Claude Code `run_in_background`) paired with `--worktree` so you can keep discussing with your main agent without waiting or write conflicts.
@@ -104,9 +106,10 @@ Once installed, just talk naturally in Antigravity (or Claude Code):
 ### Direct CLI Reference (`run_codex.sh`)
 
 ```bash
-# Scoped milestone run (default: gpt-6.2-sol, effort=high, workspace-write)
+# Scoped milestone run with thin brief + context pointer (default: gpt-6.2-sol, effort=high)
 ./skills/codex-whip/scripts/run_codex.sh --cd /path/to/repo \
-  --persist --label "auth-v2" --allow-path src/auth --prompt-file /tmp/brief.md
+  --persist --label "auth-v2" --context-file docs/plan.md \
+  --allow-path src/auth --prompt-file /tmp/codex-brief-auth-v2.md
 
 # Hard-locked read-only independent code review
 ./skills/codex-whip/scripts/run_codex.sh --cd /path/to/repo \

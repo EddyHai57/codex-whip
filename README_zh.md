@@ -42,7 +42,9 @@ flowchart LR
 
 - **默认自动派活（可一键开关）**：以 **原生 Antigravity Plugin**（`plugin.json` + ~14 行 `rules/AGENTS.md` + `skills/codex-whip/SKILL.md`）形式安装，**默认开启**——方案明确后自动将成块代码、大范围调研与独立审查派给 Codex，微小改动和决策留在主控；随时可在 **Antigravity Settings → Plugins** 一键开关。
 - **硬只读 `--mode review` & 联网 `--search`**：`--mode review` 物理锁死 `-s read-only --ephemeral`（拒绝写/持久化参数），审查绝不可能误改文件；`--search` 一键开启 Codex 原生联网搜索做调研。
-- **Git 越界检查（`--allow-path` Scope Gate）**：可重复传入允许改动的相对路径前缀；Codex 跑完后自动核对 Git staged + unstaged + untracked 路径以及 `HEAD` 是否被改动，越界或偷跑 commit 直接报 `codex_scope_gate=VIOLATION` 并以退出码 `3` 拦截。
+- **Pointer-first 薄 Brief 防断流（`--context-file`）**：已有 `plan.md` / 设计文档一律通过可重复 `--context-file <path>` 传路径让 Codex 直接从磁盘读，Brief 严控 ≤50 行，彻底避免主模型单轮吐几千字撞 90–110s 代理 SSE 断流。
+- **脏仓友好的 Git 越界检查（`--allow-path` Scope Gate）**：可重复传入允许改动的相对路径前缀；启动前先对已有脏文件计算 `(staged_blob, worktree_sha256)` 基线指纹，结束后**只校验本次运行新增或变动的文件**及 `HEAD` 稳定性，既彻底消除脏仓库误报，又能在越界改动或偷跑 commit 时以退出码 `3` 精准拦截。
+- **多对话并行日志隔离**：除 `/tmp/codex-whip-latest.log` 外，每个带 `--label` 的任务自动生成独立软链 `/tmp/codex-whip-<label>.log`，多对话并行派发互不覆盖，侧边终端可按任务名分别 `tail -F`。
 - **防语料污染（两层输出）**：所有啰嗦日志落盘到 `/tmp/codex-whip-latest.log`（侧边终端实时 `tail -F` 围观），主 Agent 只收严格 6 字段 JSON 回执（`status`、`summary`、`files_changed`、`checks`、`evidence_refs`、`risks_or_open_questions`）。
 - **双主控共享命名账本**：Antigravity 和 Claude Code 共用 `~/.codex-whip/sessions.tsv`。在 Antigravity 起的 `auth-v2` 任务，换新对话或切到 Claude Code 直接喊名字就能续跑，无需记 UUID。
 - **隔离写（`--worktree`）+ 后台异步不中断讨论**：短任务同步等结果；长任务走宿主原生后台模式（Antigravity `WaitMsBeforeAsync: 500` / Claude Code `run_in_background`）配合 `--worktree`，立刻把对话权还给你继续讨论，跑完自动通知验收。
