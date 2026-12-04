@@ -27,7 +27,7 @@ Invoke the fixed script path directly (avoid `$()` or chained shell wrappers so 
 
 - **Execution Mode (`--mode run|review`)**:
   - `run` (default): `-s workspace-write` (non-interactive, no approval prompts). Only add `--yolo` when cross-directory writes or network package installs are explicitly needed.
-  - `review`: **hard-locked `-s read-only --ephemeral`** (rejects `--persist`, `--worktree`, `--resume`, `--yolo`). Always use `--mode review` for independent code reviews and read-only diagnostics.
+  - `review`: **hard-locked `-s read-only --ephemeral`** (rejects `--persist`, `--worktree`, `--resume`, `--yolo`). Always use `--mode review` for independent code reviews and read-only diagnostics. *(Note: `-s read-only` also blocks writes to `/tmp`; if a research task needs Codex to write a long `.md` report under `/tmp`, run `--mode run --cd /tmp` while instructing it not to touch repo files.)*
 - **Model & Effort**:
   - Default: `--model sol --effort high` (`gpt-6.2-sol`, `high`) — routine coding, refactoring, PR/code review, targeted research.
   - Hard tasks: `--model astra --effort high` (or `xhigh`) (`gpt-6.2-astra`) — complex multi-file debugging, deep root-cause analysis, tricky architecture/algorithms.
@@ -125,14 +125,33 @@ open_codex.sh --session "feature-x"
 
 Runtime notes:
 - Do not run `--resume` while the user is actively typing inside that same interactive session.
-- Live monitoring: watch a specific named task via `tail -F /tmp/codex-whip-<label>.log` (printed as `codex_label_log`, safe for parallel chats) or the latest run via `tail -F /tmp/codex-whip-latest.log` (Windows: `Get-Content "$env:TEMP\codex-whip-<label>.log" -Wait` or `codex-whip-latest.log`).
+- Live monitoring: users can run **`codex-watch`** (or `./scripts/watch_codex.sh`) in a side terminal for a lively Chinese real-time dashboard across all concurrent Codex runs (auto-tracks starts, commands, web searches, stage updates, and completion stats), or fall back to raw logs via `tail -F /tmp/codex-whip-<label>.log` / `/tmp/codex-whip-latest.log`.
 - Forward any user-attached images directly via repeatable `--image <path>` flags.
 - `run_codex.sh` prints `codex_duration_sec` and `codex_tokens` on every run for cost visibility.
 
-## 6. Independent Verification Gate & Capped 2-Round Review
+## 6. Autonomous Supervisor Loop, Lively Commentary & Verification Gate
+
+Act as an encouraging, high-standards engineering manager — **lively in Chinese commentary, ruthless in verification** (never applaud broken tests or scope violations!):
+
+### Bounded Autonomous Loop (Max 4 Rounds per Task)
+- **Auto-resolve without interrupting the user**:
+  - When Codex returns `status: "ask"` with a technical question whose **single unambiguous answer** exists in the frozen `plan.md`, locked code, or tests → answer with exact citations and `--resume <label>` immediately.
+  - When your verification checks or Scope Gate fail and the fix stays strictly within the frozen baseline → feed the concrete failure output back via `--resume <label>` for another pass.
+- **Hard stop & escalate to the user ONLY when**:
+  - Fixing requires changing product/data/architecture specs or choosing among options with different user-visible behavior;
+  - Codex modified acceptance tests, violated `--allow-path` repeatedly, attempted destructive/high-risk actions, or hit the **4-round cap** / repeated identical blocker with no progress.
+  - Escalate concisely: 1-sentence blocker + 2 concrete options + rounds spent.
+- **Explicit 1–2 line Chinese progress commentary (every round)**:
+  - Keep the user visually in the loop with lively, warm Chinese micro-updates (like "大厨炒菜 / 热情经理" tone — crisp, never wordy):
+    - Dispatch: `🔥 [feature-x · sol/high] 已派单，工蜂正在后厨猛火炒菜中（侧边终端跑 codex-watch 可实时围观）。`
+    - Auto-rework: `🍳 [Codex 1/4 · feature-x] 初版出锅，但单测还差 1 个边界（未偏离基线）→ 已递上报错，自动回炉第 2 轮！`
+    - Verified pass: `👏 [Codex · feature-x] 漂亮！diff 干净、单测全绿，给这位工蜂鼓个掌！`
+    - Escalate: `🙋 [Codex · feature-x] 停下请示大老板（已跑 2/4 轮）：这里有业务口径分歧，请拍板 A 还是 B。`
+
+### Independent Verification Gate & Capped 2-Round Review
 
 Never relay Codex's claims blindly:
-- **After implementation**: check `codex_scope_gate` (if `--allow-path` was used), inspect `git status` / `git diff` yourself, and run or verify tests before reporting success.
+- **After implementation**: check `codex_scope_gate` (if `--allow-path` was used), confirm acceptance tests were not weakened/tampered with, inspect `git status` / `git diff` yourself, and run or verify tests before reporting success.
 - **After research/review**: spot-check cited `file:line` references (or read the on-disk report in `evidence_refs`).
 - **Independent Review (hard cap: 2 rounds max)**:
   - Always use `--mode review` (fresh ephemeral `sol` `high`, hard-locked `read-only`) on the diff — never resume the coding session.

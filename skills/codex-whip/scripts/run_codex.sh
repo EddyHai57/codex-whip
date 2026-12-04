@@ -371,6 +371,18 @@ LOG_FILE="${RUN_DIR}/raw.log"
 touch "$LOG_FILE"
 ln -sfn "$LOG_FILE" "$LATEST_LOG_LINK"
 
+LIVE_DIR="/tmp/codex-whip-live"
+mkdir -p "$LIVE_DIR"
+RUN_KEY="$(basename "$RUN_DIR")"
+LIVE_META="${LIVE_DIR}/${RUN_KEY}.json"
+DISPLAY_LABEL="$LABEL"
+if [[ "$DISPLAY_LABEL" == "-" && -n "$RESUME_REF" ]]; then
+  DISPLAY_LABEL="$RESUME_REF"
+fi
+if [[ "$DISPLAY_LABEL" == "-" ]]; then
+  DISPLAY_LABEL="$RUN_KEY"
+fi
+
 LABEL_LOG_LINK=""
 RAW_LOG_TAG="$LABEL"
 if [[ "$RAW_LOG_TAG" == "-" && -n "$RESUME_REF" ]]; then
@@ -518,6 +530,28 @@ else
 fi
 
 START_TS="$(date +%s)"
+python3 - "$LIVE_META" "$RUN_KEY" "$DISPLAY_LABEL" "$MODEL" "$EFFORT" "$MODE" "$LOG_FILE" "$OUT_FILE" "${LABEL_LOG_LINK:-}" "$WORKDIR" "$START_TS" <<'PY' >/dev/null 2>&1 || true
+import json, os, sys
+meta_path, run_key, label, model, effort, mode, log_file, out_file, label_log, workdir, start_ts = sys.argv[1:12]
+data = {
+    "run_id": run_key,
+    "label": label,
+    "model": model,
+    "effort": effort,
+    "mode": mode,
+    "log_file": log_file,
+    "result_file": out_file,
+    "label_log": label_log,
+    "workdir": workdir,
+    "start_ts": int(start_ts),
+    "pid": os.getpid(),
+    "status": "running",
+}
+tmp = meta_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False)
+os.replace(tmp, meta_path)
+PY
 set +e
 python3 - "$WORKDIR" "$LOG_FILE" "$TIMEOUT_SEC" "${CMD[@]}" <<'PY'
 import os, signal, subprocess, sys
@@ -687,6 +721,49 @@ fi
 if [[ -n "$SCOPE_STATUS" ]]; then
   echo "codex_scope_gate=${SCOPE_STATUS} (${SCOPE_DETAIL})"
 fi
+
+python3 - "$LIVE_META" "$RC" "$DURATION_SEC" "${TOKENS_USED:-unknown}" "$OUT_FILE" "${SCOPE_STATUS:-}" "${SESSION_ID:-}" <<'PY' >/dev/null 2>&1 || true
+import json, os, sys
+meta_path, rc_s, dur_s, tokens, out_file, scope_st, sid = sys.argv[1:8]
+rc = int(rc_s)
+data = {}
+if os.path.isfile(meta_path):
+    with open(meta_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+result_status = ""
+summary = ""
+if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
+    try:
+        with open(out_file, "r", encoding="utf-8") as f:
+            res = json.load(f)
+        result_status = str(res.get("status", ""))
+        summary = str(res.get("summary", ""))
+    except Exception:
+        pass
+if rc == 124:
+    final_status = "timeout"
+elif scope_st == "VIOLATION" or rc == 3:
+    final_status = "violation"
+elif rc != 0:
+    final_status = "failed"
+elif result_status:
+    final_status = result_status
+else:
+    final_status = "done"
+data.update({
+    "status": final_status,
+    "exit_code": rc,
+    "duration_sec": int(dur_s),
+    "tokens": tokens,
+    "session_id": sid,
+    "summary": summary[:180],
+    "end_ts": int(data.get("start_ts", 0)) + int(dur_s),
+})
+tmp = meta_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False)
+os.replace(tmp, meta_path)
+PY
 if [[ -n "$RESUME_ID" ]]; then
   echo "codex_session_mode=resumed"
 elif [[ "$PERSIST" -eq 1 ]]; then

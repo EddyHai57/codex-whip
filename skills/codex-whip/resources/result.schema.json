@@ -5,7 +5,7 @@
   "properties": {
     "status": {
       "type": "string",
-      "enum": ["done", "partial", "blocked", "failed"]
+      "enum": ["done", "ask", "partial", "blocked", "failed"]
     },
     "summary": {
       "type": "string",

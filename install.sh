@@ -33,7 +33,7 @@ else
   done
 fi
 
-chmod +x "${SKILL_SRC}/scripts/run_codex.sh" "${SKILL_SRC}/scripts/open_codex.sh"
+chmod +x "${SKILL_SRC}/scripts/run_codex.sh" "${SKILL_SRC}/scripts/open_codex.sh" "${SKILL_SRC}/scripts/watch_codex.sh"
 
 link_path() {
   local src="$1"
@@ -64,6 +64,11 @@ if [[ "$INSTALL_CLAUDE" -eq 1 ]]; then
   link_path "$SKILL_SRC" "$HOME/.claude/skills" "codex-whip" "Claude Code Skill"
 fi
 
+if mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+  ln -sfn "${SKILL_SRC}/scripts/watch_codex.sh" "$HOME/.local/bin/codex-watch"
+  echo "Installed live monitor command: $HOME/.local/bin/codex-watch -> ${SKILL_SRC}/scripts/watch_codex.sh"
+fi
+
 if command -v codex >/dev/null 2>&1; then
   echo "Detected Codex CLI: $(command -v codex)"
 elif [[ -x "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex" ]]; then
@@ -76,4 +81,5 @@ echo ""
 echo "Done!"
 echo "  - Antigravity: plugin 'codex-whip' is enabled by default (toggle on/off in Settings -> Plugins)."
 echo "  - Claude Code (optional): copy rules/AGENTS.md into ~/.claude/CLAUDE.md to enable always-on routing."
-echo "  - Live Codex logs: tail -F /tmp/codex-whip-latest.log"
+echo "  - Live Codex dashboard (side terminal): codex-watch"
+echo "  - Raw Codex logs: tail -F /tmp/codex-whip-latest.log"
