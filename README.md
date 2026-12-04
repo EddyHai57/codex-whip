@@ -41,7 +41,8 @@ flowchart LR
 ## Key Features
 
 - **Default Auto-Routing (Toggleable Plugin)**: Ships as a native **Antigravity Plugin** (`plugin.json` + ~14-line `rules/AGENTS.md` + `skills/codex-whip/SKILL.md`), **enabled by default** so Antigravity automatically delegates substantial implementation, heavy research, and independent reviews to Codex once plans are clear — and you can flip it ON/OFF anytime in **Antigravity Settings → Plugins**.
-- **Hard-Locked `--mode review` & Live `--search`**: `--mode review` physically locks `-s read-only --ephemeral` (refusing write/persist flags) so independent reviews can never modify files; `--search` enables Codex's native live web search.
+- **Network and search (Bash)**. Run mode defaults to live web search and shell network access. `--no-search` disables search, and `--offline` disables both. Review uses `-s read-only --ephemeral` with live search available via `--search`.
+- **Remote profiles (`--remote`)**. Load a JSON profile from `${CODEX_WHIP_HOME:-$HOME/.codex-whip}/remotes/` to give Codex a remote collaboration contract and report commands observed in its log. The contract provides no kernel isolation.
 - **Pointer-First Thin Briefs (`--context-file`)**: Pass existing `plan.md` / design docs via repeatable `--context-file <path>` instead of copying thousands of words into a single tool call — preventing 90–110s proxy SSE stream resets while letting Codex read files directly from disk.
 - **Dirty-Repo Safe Git Scope Gate (`--allow-path`)**: Pass repeatable repo-relative file/directory prefixes; the wrapper fingerprints pre-existing dirty files before launch and only audits paths newly created or modified during this run (plus `HEAD` stability) — failing with exit code `3` and `codex_scope_gate=VIOLATION` on any out-of-scope touch without false positives on dirty working trees.
 - **Parallel-Safe Live Logs**: Every named run exposes an isolated symlink `/tmp/codex-whip-<label>.log` alongside `/tmp/codex-whip-latest.log`, so multiple side terminals can `tail -F` parallel Codex tasks without clobbering each other.
@@ -49,7 +50,7 @@ flowchart LR
 - **Dual-Orchestrator Shared Ledger**: Antigravity and Claude Code share `~/.codex-whip/sessions.tsv`. Start a named milestone (`--label auth-v2`) in Antigravity, switch to Claude Code, and resume `"auth-v2"` by name — no UUID copy-pasting.
 - **Safe Isolation (`--worktree`) & Non-Blocking Background Dispatch**: Run quick tasks synchronously, or fire long jobs in native background mode (Antigravity `WaitMsBeforeAsync: 500` / Claude Code `run_in_background`) paired with `--worktree` so you can keep discussing with your main agent without waiting or write conflicts.
 - **Built-in Guardrails & Telemetry**: Process-group `--timeout` (default `600s`, exit `124`), `codex_duration_sec` & `codex_tokens` per run, repeatable `--image` forwarding, one-command interactive takeover (`open_codex.sh` / `open_codex.ps1`), and `--delete` / `--cleanup-all` session cleanup.
-- **Cross-Platform**: macOS / Linux (`bash` + `python3`) and Windows (`PowerShell`, UTF-8 clean, non-admin Junction install).
+- **Cross-Platform**. macOS / Linux use Bash and Python 3. Windows uses PowerShell with a non-admin junction install. PS1 has yet to sync to v4.
 
 ---
 
@@ -118,6 +119,10 @@ Once installed, just talk naturally in Antigravity (or Claude Code):
 # Live web research with Codex
 ./skills/codex-whip/scripts/run_codex.sh --cd /tmp \
   --mode review --search --prompt-file /tmp/research-brief.md
+
+# Use the lab profile (remotes/lab.json) with one extra read-only path
+./skills/codex-whip/scripts/run_codex.sh --remote lab --remote-ro /data/shared \
+  --prompt-file /tmp/remote-brief.md
 
 # Resume by name (exact or unique substring; auto-restores workdir)
 ./skills/codex-whip/scripts/run_codex.sh --resume "auth-v2" --prompt-file /tmp/followup.md

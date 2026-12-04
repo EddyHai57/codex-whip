@@ -41,7 +41,8 @@ flowchart LR
 ## 核心特性
 
 - **默认自动派活（可一键开关）**：以 **原生 Antigravity Plugin**（`plugin.json` + ~14 行 `rules/AGENTS.md` + `skills/codex-whip/SKILL.md`）形式安装，**默认开启**——方案明确后自动将成块代码、大范围调研与独立审查派给 Codex，微小改动和决策留在主控；随时可在 **Antigravity Settings → Plugins** 一键开关。
-- **硬只读 `--mode review` & 联网 `--search`**：`--mode review` 物理锁死 `-s read-only --ephemeral`（拒绝写/持久化参数），审查绝不可能误改文件；`--search` 一键开启 Codex 原生联网搜索做调研。
+- **网络与搜索（Bash）**。Run 模式默认开启实时网页搜索和 shell 网络访问。`--no-search` 关闭搜索，`--offline` 同时关闭两者。Review 使用 `-s read-only --ephemeral`，可通过 `--search` 开启实时搜索。
+- **远程配置（`--remote`）**。从 `${CODEX_WHIP_HOME:-$HOME/.codex-whip}/remotes/` 加载 JSON 配置，将远程协作约定加入提示词，并报告日志中观察到的命令。协作约定不提供内核隔离。
 - **Pointer-first 薄 Brief 防断流（`--context-file`）**：已有 `plan.md` / 设计文档一律通过可重复 `--context-file <path>` 传路径让 Codex 直接从磁盘读，Brief 严控 ≤50 行，彻底避免主模型单轮吐几千字撞 90–110s 代理 SSE 断流。
 - **脏仓友好的 Git 越界检查（`--allow-path` Scope Gate）**：可重复传入允许改动的相对路径前缀；启动前先对已有脏文件计算 `(staged_blob, worktree_sha256)` 基线指纹，结束后**只校验本次运行新增或变动的文件**及 `HEAD` 稳定性，既彻底消除脏仓库误报，又能在越界改动或偷跑 commit 时以退出码 `3` 精准拦截。
 - **多对话并行日志隔离**：除 `/tmp/codex-whip-latest.log` 外，每个带 `--label` 的任务自动生成独立软链 `/tmp/codex-whip-<label>.log`，多对话并行派发互不覆盖，侧边终端可按任务名分别 `tail -F`。
@@ -49,7 +50,7 @@ flowchart LR
 - **双主控共享命名账本**：Antigravity 和 Claude Code 共用 `~/.codex-whip/sessions.tsv`。在 Antigravity 起的 `auth-v2` 任务，换新对话或切到 Claude Code 直接喊名字就能续跑，无需记 UUID。
 - **隔离写（`--worktree`）+ 后台异步不中断讨论**：短任务同步等结果；长任务走宿主原生后台模式（Antigravity `WaitMsBeforeAsync: 500` / Claude Code `run_in_background`）配合 `--worktree`，立刻把对话权还给你继续讨论，跑完自动通知验收。
 - **内置护栏与成本观测**：进程组级 `--timeout`（默认 `600s`，超时退出码 `124`）、自动统计 `codex_duration_sec` 和 `codex_tokens`、支持多张 `--image` 原图直传、一键弹出终端接管交互（`open_codex.sh` / `open_codex.ps1`）、`--delete` / `--cleanup-all` 清理历史。
-- **全平台支持**：macOS / Linux（Bash + Python 3）与 Windows（PowerShell，UTF-8 无乱码，免管理员权限目录联接安装）。
+- **全平台支持**。macOS / Linux 使用 Bash 和 Python 3，Windows 使用 PowerShell 和免管理员权限的目录联接安装。PS1 尚未同步到 v4。
 
 ---
 
@@ -102,6 +103,13 @@ cd codex-whip
 - **后台异步不中断讨论**：*「把这个重构扔后台让 codex 带着 `--worktree` 和 `--allow-path src/pipeline` 去跑，咱们继续聊下一个模块。」*
 - **亲自接管终端**：*「帮我在终端里打开 `billing-v2` 那个 codex 对话。」*
 - **里程碑收尾清理**：*「这块验完了，把 `billing-v2` 删掉」* 或 *「清理所有未删的 codex 会话。」*
+
+调用 `lab` 远程配置（`remotes/lab.json`），并为本次运行追加一个只读路径。
+
+```bash
+./skills/codex-whip/scripts/run_codex.sh --remote lab --remote-ro /data/shared \
+  --prompt-file /tmp/remote-brief.md
+```
 
 ---
 

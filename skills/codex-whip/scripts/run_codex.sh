@@ -33,6 +33,8 @@ EFFORT="${CODEX_WHIP_DEFAULT_EFFORT:-high}"
 SERVICE_TIER="${CODEX_WHIP_SERVICE_TIER:-}"
 TIMEOUT_SEC="${CODEX_WHIP_TIMEOUT:-600}"
 SEARCH=0
+NO_SEARCH=0
+OFFLINE=0
 YOLO=0
 WORKTREE=0
 PERSIST=0
@@ -45,6 +47,8 @@ LABEL="-"
 PROMPT=""
 PROMPT_FILE=""
 OUT_FILE=""
+REMOTE_NAME=""
+REMOTE_RO_ROOTS=()
 IMAGES=()
 CONTEXT_FILES=()
 ALLOW_PATHS=()
@@ -60,7 +64,11 @@ Usage: run_codex.sh [OPTIONS]
   --no-fast                 Disable Fast mode (-c service_tier="standard")
   --service-tier <tier>     Explicit service_tier override (priority | fast | standard | flex | inherit)
   --timeout <sec>           Kill run after N seconds, exit 124 (default: 600; 0 = no limit)
-  --search                  Enable Codex native live web search (--search)
+  --search                  Enable live web search (already on in run mode)
+  --no-search               Disable web search while keeping workspace network access on (run only)
+  --offline                 Disable web search and workspace network access (run only)
+  --remote <name>           Add a remote contract from CODEX_WHIP_HOME/remotes/<name>.json
+  --remote-ro <abs>         Add a read-only remote root for this run (repeatable, requires --remote)
   --prompt <text>           Inline prompt text
   --prompt-file <path>      Read prompt from file (preferred for structured briefs)
   --context-file <path>     Existing plan/spec/doc path for Codex to read from disk (repeatable; keeps brief thin)
@@ -80,7 +88,7 @@ Usage: run_codex.sh [OPTIONS]
 
 Environment variables:
   CODEX_BIN                 Explicit path to codex executable
-  CODEX_WHIP_HOME           Directory for sessions.tsv ledger (default: ~/.codex-whip)
+  CODEX_WHIP_HOME           Directory for sessions.tsv and remote profiles (default: ~/.codex-whip)
   CODEX_WHIP_DEFAULT_MODEL  Default model id (default: gpt-6.2-sol)
   CODEX_WHIP_DEFAULT_EFFORT Default reasoning effort (default: high)
   CODEX_WHIP_SERVICE_TIER   Default service_tier override (empty = inherit ~/.codex/config.toml)
@@ -102,9 +110,10 @@ validate_allow_path() {
 
 resolve_session_ref() {
   local ref="$1"
-  local require_uuid="${2:-0}"
+  local action="$2"
 
   if is_uuid "$ref"; then
+    ref="$(printf '%s' "$ref" | tr 'A-F' 'a-f')"
     local rec_dir=""
     if [[ -s "$LEDGER_PATH" ]]; then
       rec_dir="$(awk -F'\t' -v id="$ref" '$2 == id { print $3; exit }' "$LEDGER_PATH" || true)"
@@ -118,6 +127,8 @@ resolve_session_ref() {
     matches="$(python3 - "$LEDGER_PATH" "$ref" <<'PY'
 import sys
 ledger_path, query = sys.argv[1], sys.argv[2].strip().lower()
+if not query:
+    sys.exit(0)
 rows = []
 with open(ledger_path, "r", encoding="utf-8") as f:
     for line in f:
@@ -141,8 +152,7 @@ else:
     print("NONE")
 PY
 )"
-    local header
-    header="$(printf '%s\n' "$matches" | head -n 1)"
+    local header="${matches%%$'\n'*}"
     if [[ "$header" == OK$'\t'* ]]; then
       printf '%s\n' "${header#OK$'\t'}"
       return 0
@@ -154,8 +164,8 @@ PY
     fi
   fi
 
-  if [[ "$require_uuid" -eq 1 ]]; then
-    echo "Error: session '${ref}' not found in ${LEDGER_PATH} (codex delete --force requires a UUID)." >&2
+  if [[ "$action" != "archive" ]]; then
+    echo "Error: session '${ref}' not found in ${LEDGER_PATH}. Pass a ledger label or UUID." >&2
     return 2
   fi
 
@@ -210,6 +220,21 @@ while [[ $# -gt 0 ]]; do
       TIMEOUT_SEC="$2"; shift 2 ;;
     --search)
       SEARCH=1; shift ;;
+    --no-search)
+      NO_SEARCH=1; shift ;;
+    --offline)
+      OFFLINE=1; shift ;;
+    --remote|--remote-ro|--resume)
+      if [[ -z "${2:-}" || "$2" == --* ]]; then
+        echo "Error: $1 requires a non-empty argument." >&2
+        exit 2
+      fi
+      case "$1" in
+        --remote) REMOTE_NAME="$2" ;;
+        --remote-ro) REMOTE_RO_ROOTS+=("$2") ;;
+        --resume) RESUME_REF="$2" ;;
+      esac
+      shift 2 ;;
     --prompt)
       PROMPT="$2"; shift 2 ;;
     --prompt-file)
@@ -227,8 +252,6 @@ while [[ $# -gt 0 ]]; do
       PERSIST=1; shift ;;
     --label)
       LABEL="$2"; shift 2 ;;
-    --resume)
-      RESUME_REF="$2"; shift 2 ;;
     --delete)
       DELETE_REF="$2"; shift 2 ;;
     --archive)
@@ -250,6 +273,37 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$MODE" != "run" && "$MODE" != "review" ]]; then
+  echo "Error: --mode must be 'run' or 'review' (got '${MODE}')." >&2
+  exit 2
+fi
+
+if [[ "$MODE" == "review" ]]; then
+  if [[ "$PERSIST" -eq 1 || "$WORKTREE" -eq 1 || -n "$RESUME_REF" || "$YOLO" -eq 1 ||
+        "$OFFLINE" -eq 1 || "$NO_SEARCH" -eq 1 || -n "$REMOTE_NAME" ||
+        -n "$DELETE_REF" || -n "$ARCHIVE_REF" || "$CLEANUP_ALL" -eq 1 ]]; then
+    echo "Error: --mode review is read-only & ephemeral (cannot combine with --persist, --worktree, --resume, --yolo, --offline, --no-search, --remote, --delete, --archive, or --cleanup-all)." >&2
+    exit 2
+  fi
+fi
+
+if [[ "$OFFLINE" -eq 1 && ( "$YOLO" -eq 1 || -n "$REMOTE_NAME" ) ]]; then
+  echo "Error: --offline cannot combine with --yolo or --remote." >&2
+  exit 2
+fi
+if [[ -n "$RESUME_REF" && "$WORKTREE" -eq 1 ]]; then
+  echo "Error: --resume cannot combine with --worktree." >&2
+  exit 2
+fi
+if [[ "${#REMOTE_RO_ROOTS[@]}" -gt 0 && -z "$REMOTE_NAME" ]]; then
+  echo "Error: --remote-ro requires --remote." >&2
+  exit 2
+fi
+if [[ -n "$REMOTE_NAME" && ! "$REMOTE_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "Error: --remote profile names must match [A-Za-z0-9._-]+." >&2
+  exit 2
+fi
+
 if [[ "$LIST_SESSIONS" -eq 1 ]]; then
   if [[ ! -s "$LEDGER_PATH" ]]; then
     echo "(no active tracked sessions)"
@@ -260,21 +314,8 @@ if [[ "$LIST_SESSIONS" -eq 1 ]]; then
   exit 0
 fi
 
-if [[ "$MODE" != "run" && "$MODE" != "review" ]]; then
-  echo "Error: --mode must be 'run' or 'review' (got '${MODE}')." >&2
-  exit 2
-fi
-
-if [[ "$MODE" == "review" ]]; then
-  if [[ "$PERSIST" -eq 1 || "$WORKTREE" -eq 1 || -n "$RESUME_REF" || "$YOLO" -eq 1 ]]; then
-    echo "Error: --mode review is hard-locked read-only & ephemeral (cannot combine with --persist, --worktree, --resume, or --yolo)." >&2
-    exit 2
-  fi
-fi
-
-CODEX_BIN="$(resolve_codex_bin)"
-
 if [[ "$CLEANUP_ALL" -eq 1 ]]; then
+  CODEX_BIN="$(resolve_codex_bin)"
   if [[ ! -s "$LEDGER_PATH" ]]; then
     echo "No active tracked sessions to clean up."
     exit 0
@@ -296,7 +337,8 @@ if [[ "$CLEANUP_ALL" -eq 1 ]]; then
 fi
 
 if [[ -n "$DELETE_REF" ]]; then
-  RESOLVED="$(resolve_session_ref "$DELETE_REF" 1)"
+  CODEX_BIN="$(resolve_codex_bin)"
+  RESOLVED="$(resolve_session_ref "$DELETE_REF" delete)"
   DELETE_ID="${RESOLVED%%$'\t'*}"
   "$CODEX_BIN" delete --force "$DELETE_ID"
   ledger_remove "$DELETE_ID"
@@ -304,7 +346,8 @@ if [[ -n "$DELETE_REF" ]]; then
 fi
 
 if [[ -n "$ARCHIVE_REF" ]]; then
-  RESOLVED="$(resolve_session_ref "$ARCHIVE_REF" 0)"
+  CODEX_BIN="$(resolve_codex_bin)"
+  RESOLVED="$(resolve_session_ref "$ARCHIVE_REF" archive)"
   ARCHIVE_ID="${RESOLVED%%$'\t'*}"
   "$CODEX_BIN" archive "$ARCHIVE_ID"
   ledger_remove "$ARCHIVE_ID"
@@ -343,11 +386,18 @@ done
 
 RESUME_ID=""
 if [[ -n "$RESUME_REF" ]]; then
-  RESOLVED="$(resolve_session_ref "$RESUME_REF" 0)"
+  RESOLVED="$(resolve_session_ref "$RESUME_REF" resume)"
   RESUME_ID="${RESOLVED%%$'\t'*}"
+  if ! is_uuid "$RESUME_ID"; then
+    echo "Error: session '${RESUME_REF}' resolved to an invalid UUID in the ledger." >&2
+    exit 2
+  fi
   RECORDED_DIR="${RESOLVED#*$'\t'}"
   if [[ "$WORKDIR_EXPLICIT" -eq 0 && -n "$RECORDED_DIR" && -d "$RECORDED_DIR" ]]; then
     WORKDIR="$RECORDED_DIR"
+  fi
+  if [[ "$WORKDIR" != /* ]]; then
+    WORKDIR="$(cd "./$WORKDIR" && pwd)"
   fi
 fi
 
@@ -367,14 +417,7 @@ if [[ "${#CONTEXT_FILES[@]}" -gt 0 ]]; then
 fi
 
 RUN_DIR="$(mktemp -d /tmp/codex-whip.XXXXXX)"
-LOG_FILE="${RUN_DIR}/raw.log"
-touch "$LOG_FILE"
-ln -sfn "$LOG_FILE" "$LATEST_LOG_LINK"
-
-LIVE_DIR="/tmp/codex-whip-live"
-mkdir -p "$LIVE_DIR"
 RUN_KEY="$(basename "$RUN_DIR")"
-LIVE_META="${LIVE_DIR}/${RUN_KEY}.json"
 DISPLAY_LABEL="$LABEL"
 if [[ "$DISPLAY_LABEL" == "-" && -n "$RESUME_REF" ]]; then
   DISPLAY_LABEL="$RESUME_REF"
@@ -382,6 +425,82 @@ fi
 if [[ "$DISPLAY_LABEL" == "-" ]]; then
   DISPLAY_LABEL="$RUN_KEY"
 fi
+
+if [[ -n "$REMOTE_NAME" ]]; then
+  if ! REMOTE_CONTRACT="$(python3 - "${STATE_DIR}/remotes/${REMOTE_NAME}.json" "$DISPLAY_LABEL" "${REMOTE_RO_ROOTS[@]+"${REMOTE_RO_ROOTS[@]}"}" <<'PY'
+import json, posixpath, re, sys
+
+profile_path, label, *extra_ro = sys.argv[1:]
+
+def validate_roots(roots, field):
+    if not isinstance(roots, list):
+        raise ValueError(f"{field} must be a list of absolute paths")
+    normalized = []
+    for root in roots:
+        if (not isinstance(root, str) or not root.startswith("/") or
+                ".." in root.split("/") or any(ord(c) < 32 for c in root)):
+            raise ValueError(f"{field} requires absolute paths without '..' components or control characters")
+        normalized.append("/" + posixpath.normpath(root).lstrip("/"))
+    return normalized
+
+def contains(parent, path):
+    return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+try:
+    with open(profile_path, encoding="utf-8") as f:
+        profile = json.load(f)
+    if not isinstance(profile, dict):
+        raise ValueError("profile must be a JSON object")
+    host = profile.get("host")
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@:-]*", host):
+        raise ValueError("host must match [A-Za-z0-9][A-Za-z0-9._@:-]*")
+    rw = validate_roots(profile.get("rw_roots"), "rw_roots")
+    if not rw:
+        raise ValueError("rw_roots must not be empty")
+    ro = validate_roots(profile.get("ro_roots", []), "ro_roots")
+    ro.extend(validate_roots(extra_ro, "--remote-ro"))
+    if any(contains(w, r) or contains(r, w) for w in rw for r in ro):
+        raise ValueError("rw_roots and ro_roots must not overlap")
+    max_gpus = profile.get("max_gpus")
+    if "max_gpus" in profile and (type(max_gpus) is not int or max_gpus < 0):
+        raise ValueError("max_gpus must be a non-negative integer")
+    notes = profile.get("notes", "")
+    if not isinstance(notes, str):
+        raise ValueError("notes must be a string")
+except (OSError, ValueError) as exc:
+    sys.exit(f"Error: invalid remote profile {profile_path}: {exc}")
+
+gpu_limit = f"use at most {max_gpus} GPU(s)" if max_gpus is not None else "use only the GPUs needed for the task"
+print(f"""Remote Boundary Contract
+This collaboration contract relies on the worker to follow it and provides no kernel isolation.
+Host: {host}
+RW_ROOTS: {json.dumps(rw)}. Read, write, and delete only within these roots, except for reads under RO_ROOTS. Keep HF_HOME, TORCH_HOME, and TMPDIR inside RW_ROOTS.
+RO_ROOTS: {json.dumps(ro)}. Read only. Never modify, create, or delete here. All other remote paths are off-limits.
+Run nvidia-smi first, use idle GPUs only, set CUDA_VISIBLE_DEVICES, and {gpu_limit}. Never use broad pkill or killall. Tag your processes and tmux sessions {json.dumps('codex-' + label)} and stop only those with that tag.
+Edit code locally, sync only to RW_ROOTS, and never use rsync --delete on parent directories.
+Return status "ask" if you need sudo, a path outside the roots, a GPU when none is free, or disk cleanup.""")
+if notes:
+    print("Profile notes:", json.dumps(notes))
+PY
+)"; then
+    rmdir "$RUN_DIR"
+    exit 2
+  fi
+  PROMPT="${REMOTE_CONTRACT}"$'\n\n'"${PROMPT}"
+fi
+
+CODEX_BIN="$(resolve_codex_bin)" || {
+  CODEX_RC=$?
+  rmdir "$RUN_DIR"
+  exit "$CODEX_RC"
+}
+LOG_FILE="${RUN_DIR}/raw.log"
+touch "$LOG_FILE"
+ln -sfn "$LOG_FILE" "$LATEST_LOG_LINK"
+
+LIVE_DIR="/tmp/codex-whip-live"
+mkdir -p "$LIVE_DIR"
+LIVE_META="${LIVE_DIR}/${RUN_KEY}.json"
 
 LABEL_LOG_LINK=""
 RAW_LOG_TAG="$LABEL"
@@ -414,8 +533,11 @@ def run_git(args):
         raise RuntimeError(res.stderr.decode("utf-8", "replace").strip() or "git failed")
     return res.stdout
 
+def strip_dot_prefix(path):
+    return path[2:] if path.startswith("./") else path
+
 def split_z(raw):
-    return [item.decode("utf-8", "replace").lstrip("./") for item in raw.split(b"\x00") if item]
+    return [strip_dot_prefix(item.decode("utf-8", "replace")) for item in raw.split(b"\x00") if item]
 
 cached = set(split_z(run_git(["diff", "--cached", "--name-only", "--no-renames", "-z"])))
 unstaged = set(split_z(run_git(["diff", "--name-only", "--no-renames", "-z"])))
@@ -431,7 +553,7 @@ if cached:
         meta, p = entry.split(b"\t", 1)
         parts = meta.decode("utf-8", "replace").split()
         if len(parts) >= 2:
-            staged_oids[p.decode("utf-8", "replace").lstrip("./")] = parts[1]
+            staged_oids[strip_dot_prefix(p.decode("utf-8", "replace"))] = parts[1]
 
 def wt_fp(rel_path):
     full = os.path.join(repo_dir, rel_path)
@@ -469,17 +591,31 @@ if [[ -z "$OUT_FILE" ]]; then
   OUT_FILE="${RUN_DIR}/result.json"
 fi
 
-CMD=("$CODEX_BIN")
-if [[ "$SEARCH" -eq 1 ]]; then
-  CMD+=(--search)
+SEARCH_MODE="live"
+NETWORK_ENABLED="true"
+NETWORK_MODE="on"
+if [[ "$MODE" == "review" || "$OFFLINE" -eq 1 ]]; then
+  NETWORK_ENABLED="false"
+  NETWORK_MODE="off"
+elif [[ "$YOLO" -eq 1 ]]; then
+  NETWORK_MODE="yolo"
+fi
+if [[ "$OFFLINE" -eq 1 || "$NO_SEARCH" -eq 1 || ( "$MODE" == "review" && "$SEARCH" -eq 0 ) ]]; then
+  SEARCH_MODE="disabled"
+fi
+NETWORK_ARGS=(-c "web_search=\"${SEARCH_MODE}\"" -c "sandbox_workspace_write.network_access=${NETWORK_ENABLED}")
+if [[ "$SEARCH_MODE" == "disabled" ]]; then
+  NETWORK_ARGS+=(--disable apps)
 fi
 
+CMD=("$CODEX_BIN")
 if [[ -n "$RESUME_ID" ]]; then
   CMD+=(
-    exec resume
+    exec -C "$WORKDIR" resume
     --skip-git-repo-check
     -m "$MODEL"
     -c "model_reasoning_effort=\"${EFFORT}\""
+    "${NETWORK_ARGS[@]}"
     --output-schema "$SCHEMA_PATH"
     -o "$OUT_FILE"
   )
@@ -489,13 +625,12 @@ if [[ -n "$RESUME_ID" ]]; then
   for img in "${IMAGES[@]+"${IMAGES[@]}"}"; do
     CMD+=(-i "$img")
   done
-  if [[ "$WORKTREE" -eq 1 ]]; then
-    CMD+=(--worktree)
-  fi
   if [[ "$YOLO" -eq 1 ]]; then
     CMD+=(--dangerously-bypass-approvals-and-sandbox)
+  else
+    CMD+=(-c 'sandbox_mode="workspace-write"')
   fi
-  CMD+=("$RESUME_ID" "$PROMPT")
+  CMD+=(-- "$RESUME_ID" "$PROMPT")
 else
   CMD+=(
     exec
@@ -503,6 +638,7 @@ else
     --color never
     -m "$MODEL"
     -c "model_reasoning_effort=\"${EFFORT}\""
+    "${NETWORK_ARGS[@]}"
     --cd "$WORKDIR"
     --output-schema "$SCHEMA_PATH"
     -o "$OUT_FILE"
@@ -606,8 +742,10 @@ fi
 SCOPE_STATUS=""
 SCOPE_DETAIL=""
 if [[ "${#ALLOW_PATHS[@]}" -gt 0 && "$RC" -eq 0 ]]; then
-  SCOPE_DIR="${CODEX_WORKDIR:-$WORKDIR}"
-  [[ -d "$SCOPE_DIR" ]] || SCOPE_DIR="$WORKDIR"
+  SCOPE_DIR="$WORKDIR"
+  if [[ -z "$RESUME_ID" && -d "$CODEX_WORKDIR" ]]; then
+    SCOPE_DIR="$CODEX_WORKDIR"
+  fi
   set +e
   SCOPE_OUTPUT="$(python3 - "$SCOPE_DIR" "$BASELINE_HEAD" "${BASELINE_SNAPSHOT:-}" "${ALLOW_PATHS[@]}" <<'PY'
 import hashlib, json, os, subprocess, sys
@@ -615,7 +753,11 @@ import hashlib, json, os, subprocess, sys
 repo_dir = sys.argv[1]
 baseline_head = sys.argv[2]
 baseline_path = sys.argv[3]
-allow = [p.lstrip("./").rstrip("/") for p in sys.argv[4:] if p]
+
+def strip_dot_prefix(path):
+    return path[2:] if path.startswith("./") else path
+
+allow = [strip_dot_prefix(p).rstrip("/") for p in sys.argv[4:]]
 
 def run_git(args):
     res = subprocess.run(["git", "-C", repo_dir] + args, capture_output=True)
@@ -624,7 +766,7 @@ def run_git(args):
     return res.stdout
 
 def split_z(raw):
-    return [item.decode("utf-8", "replace").lstrip("./") for item in raw.split(b"\x00") if item]
+    return [strip_dot_prefix(item.decode("utf-8", "replace")) for item in raw.split(b"\x00") if item]
 
 def wt_fp(rel_path):
     full = os.path.join(repo_dir, rel_path)
@@ -663,7 +805,7 @@ try:
             meta, p = entry.split(b"\t", 1)
             parts = meta.decode("utf-8", "replace").split()
             if len(parts) >= 2:
-                staged_oids[p.decode("utf-8", "replace").lstrip("./")] = parts[1]
+                staged_oids[strip_dot_prefix(p.decode("utf-8", "replace"))] = parts[1]
 
     post = {}
     for p in sorted(dirty):
@@ -703,13 +845,65 @@ PY
   fi
 fi
 
+REMOTE_CMD_COUNT=""
+REMOTE_AUDIT="${RUN_DIR}/remote_audit.log"
+if [[ "$NETWORK_MODE" != "off" ]]; then
+  if ! REMOTE_CMD_COUNT="$(python3 - "$LOG_FILE" "$REMOTE_AUDIT" "$REMOTE_NAME" <<'PY'
+import os, re, sys
+
+log_path, audit_path, profile = sys.argv[1:]
+remote_tool = re.compile(r"(?:^|[\s/;&|('`\"])(?:ssh|scp|rsync|sftp)(?=$|[\s;&|)'`\"])")
+commands = {}
+command_lines = None
+with open(log_path, encoding="utf-8", errors="replace") as log:
+    for raw_line in log:
+        line = raw_line.rstrip("\r\n")
+        if command_lines is None:
+            if line.strip() == "exec":
+                command_lines = []
+            continue
+        if not line.startswith((" succeeded in", " exited ", " failed")):
+            command_lines.append(line)
+            continue
+        command = "\n".join(command_lines).strip()
+        command_lines = None
+        command = re.sub(r"^/(?:bin|usr/bin)/(?:z|ba)?sh\s+-[a-z]+\s+", "", command)
+        command = re.sub(r"\s+in\s+\S+$", "", command)
+        if len(command) >= 2 and command[0] == command[-1] and command[0] in "'\"":
+            command = command[1:-1]
+        if remote_tool.search(command):
+            commands[command] = None
+
+if commands or profile:
+    # RUN_DIR is writable by the sandboxed worker: create exclusively and never follow a planted symlink.
+    fd = os.open(audit_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as audit:
+        for command in commands:
+            print(command, file=audit)
+    print(len(commands))
+PY
+)"; then
+    REMOTE_CMD_COUNT=""
+    echo "Warning: could not summarize remote commands observed in the raw log." >&2
+  fi
+fi
+
 echo "codex_exit_code=${RC}"
 echo "codex_mode=${MODE}"
 echo "codex_model=${MODEL} (effort=${EFFORT}, tier=${SERVICE_TIER:-inherit})"
 echo "codex_duration_sec=${DURATION_SEC}"
 echo "codex_tokens=${TOKENS_USED:-unknown}"
-if [[ "$SEARCH" -eq 1 ]]; then
-  echo "codex_search=enabled"
+echo "codex_search=${SEARCH_MODE}"
+if [[ "$SEARCH_MODE" == "disabled" ]]; then
+  echo "codex_apps=off"
+fi
+echo "codex_network=${NETWORK_MODE}"
+if [[ -n "$REMOTE_NAME" ]]; then
+  echo "codex_remote=${REMOTE_NAME}"
+fi
+if [[ -n "$REMOTE_CMD_COUNT" ]]; then
+  echo "codex_remote_cmds_observed=${REMOTE_CMD_COUNT}"
+  echo "codex_remote_audit=${REMOTE_AUDIT}"
 fi
 if [[ "$RC" -eq 124 ]]; then
   echo "codex_timeout_sec=${TIMEOUT_SEC}"
