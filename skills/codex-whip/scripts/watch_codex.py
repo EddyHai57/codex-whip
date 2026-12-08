@@ -779,6 +779,7 @@ class BoardViewport:
         self.selected_id = None
         self.scroll_top = 0
         self.ordered_ids = []
+        self.follow_top = True
 
     def move(self, delta):
         if self.ordered_ids:
@@ -787,10 +788,29 @@ class BoardViewport:
             self.selected_id = self.ordered_ids[index]
 
 
-def render_board(trackers, vibes, spin, args, expanded_ids, hide_finished, interactive, size, viewport=None):
+def is_empty_bounce(tracker):
+    meta = tracker.meta
+    if "duration_sec" not in meta:
+        return False
+    duration = meta["duration_sec"]
+    tokens = meta.get("tokens")
+    return (meta.get("status") == "failed"
+            and type(duration) is int and 0 <= duration <= 2
+            and tokens in (None, "", "unknown")
+            and tracker.cmd_count == 0 and not tracker.steps and not tracker.stage_notes
+            and not meta.get("summary"))
+
+
+def render_board(trackers, vibes, spin, args, expanded_ids, hide_finished, interactive, size, viewport=None,
+                 *, hide_empty_fails=True):
     cols, rows = size if size else (None, None)
     running = [t for t in trackers.values() if t.meta.get("status") == "running"]
     finished = [t for t in trackers.values() if t.meta.get("status") != "running"]
+    hidden_bounces = 0
+    if hide_empty_fails:
+        visible_finished = [t for t in finished if not is_empty_bounce(t)]
+        hidden_bounces = len(finished) - len(visible_finished)
+        finished = visible_finished
     running.sort(key=lambda t: t.meta.get("start_ts", 0), reverse=True)
     finished.sort(key=lambda t: t.meta.get("end_ts", t.meta.get("start_ts", 0)), reverse=True)
     alerts = sum(t.meta.get("status") in ("violation", "timeout", "failed", "ask", "disconnected") for t in finished)
@@ -805,16 +825,20 @@ def render_board(trackers, vibes, spin, args, expanded_ids, hide_finished, inter
     lines = block(header, "1;36")
     if args.label:
         lines.extend(block(f"过滤条件: label 包含 '{args.label}'", "90"))
+    empty_fails_control = f"[e] 空错({hidden_bounces})" if hidden_bounces else "[e] 空错"
     if interactive:
-        lines.extend(block("↑/↓ 移动 · [a] 详情 · [c] 已结束 · [q] 退出", "90"))
+        lines.extend(block(f"↑/↓ 移动 · [t] 回顶 · [a] 详情 · [c] 已结束 · {empty_fails_control} · [q] 退出", "90"))
+    elif hidden_bounces:
+        lines.extend(block(f"已隐藏空错({hidden_bounces}) · --show-empty-fails", "90"))
     lines.append(color("90", "─" * (cols or 110), args.use_color))
     ordered = running + ([] if hide_finished else finished)
     if viewport is None:
         viewport = BoardViewport()
     viewport.ordered_ids = [tracker.run_id for tracker in ordered]
-    if viewport.selected_id not in viewport.ordered_ids:
+    if viewport.follow_top or viewport.selected_id not in viewport.ordered_ids:
         viewport.selected_id = ordered[0].run_id if ordered else None
         viewport.scroll_top = 0
+        viewport.follow_top = True
     if not ordered:
         message = "当前仅显示运行中任务。" if hide_finished and finished else "💤 后厨待命中，等待主控派活..."
         lines.extend(block(message, "90"))
@@ -980,13 +1004,14 @@ class BoardKeys:
 def monitor(live_dir, vibes, args):
     board = args.board or not args.stream
     output_tty = sys.stdout.isatty()
-    redraw_terminal = board and not args.once and output_tty
+    redraw_terminal = board and not args.stream and not args.once and output_tty
     interactive = redraw_terminal and sys.stdin.isatty()
     fd = sys.stdin.fileno() if interactive else None
     settings = termios.tcgetattr(fd) if interactive else None
     trackers = {}
     expanded_ids = set()
     hide_finished = False
+    hide_empty_fails = not args.show_empty_fails
     since = time.time()
     next_poll = 0
     spin = 0
@@ -996,6 +1021,7 @@ def monitor(live_dir, vibes, args):
     viewport = BoardViewport()
     keys = BoardKeys()
     wake_read = wake_write = old_wakeup = old_sigwinch = None
+    entered_alt_screen = False
 
     def stop(_signum, _frame):
         raise KeyboardInterrupt
@@ -1014,7 +1040,8 @@ def monitor(live_dir, vibes, args):
             os.set_blocking(wake_write, False)
             old_sigwinch = signal.signal(signal.SIGWINCH, resize)
             old_wakeup = signal.set_wakeup_fd(wake_write)
-            print("\033[?25l", end="", flush=True)
+            print("\033[?1049h\033[?25l", end="", flush=True)
+            entered_alt_screen = True
         read_fds = [source for source in (fd, wake_read) if source is not None]
         if args.stream:
             title = f"📡 codex-whip 瀑布流日志模式 — 已载入 {len(vibes['cooking'])} 条动态短语（Ctrl+C 退出）"
@@ -1037,6 +1064,7 @@ def monitor(live_dir, vibes, args):
                     size = (cols or 100, (rows or 30) if redraw_terminal else None)
                 frame, visible_ids = render_board(
                     trackers, vibes, spin, args, expanded_ids, hide_finished, interactive, size, viewport,
+                    hide_empty_fails=hide_empty_fails,
                 )
                 slot_map = dict(enumerate(visible_ids[:9], 1))
                 print("\033[H\033[J" + frame if redraw_terminal else frame,
@@ -1073,9 +1101,19 @@ def monitor(live_dir, vibes, args):
                 run_id = slot_map.get(int(key))
                 if run_id is not None:
                     viewport.selected_id = run_id
+                    viewport.follow_top = key == b"1" and viewport.scroll_top == 0
                     expanded_ids.symmetric_difference_update([run_id])
             elif key in (b"j", b"k"):
                 viewport.move(1 if key == b"j" else -1)
+                if viewport.ordered_ids:
+                    at_top = viewport.selected_id == viewport.ordered_ids[0]
+                    if key == b"j" and not at_top:
+                        viewport.follow_top = False
+                    elif key == b"k" and at_top:
+                        viewport.follow_top = True
+            elif key == b"t":
+                viewport.follow_top = True
+                viewport.scroll_top = 0
             elif key in (b"\r", b"\n", b" "):
                 if viewport.selected_id is not None:
                     expanded_ids.symmetric_difference_update([viewport.selected_id])
@@ -1086,6 +1124,8 @@ def monitor(live_dir, vibes, args):
                     expanded_ids.update(visible_ids)
             elif key == b"c":
                 hide_finished = not hide_finished
+            elif key == b"e":
+                hide_empty_fails = not hide_empty_fails
             redraw = True
     except KeyboardInterrupt:
         print(color("90", "\n👋 调度大屏已收工。", args.use_color), flush=True)
@@ -1098,13 +1138,15 @@ def monitor(live_dir, vibes, args):
             for source in (wake_read, wake_write):
                 if source is not None:
                     os.close(source)
-            if redraw_terminal:
-                print("\033[?25h", end="", flush=True)
         finally:
-            if settings is not None:
-                # On macOS, restoring canonical mode without a flush sets PENDIN.
-                termios.tcsetattr(fd, termios.TCSAFLUSH, settings)
-            signal.signal(signal.SIGTERM, old_sigterm)
+            try:
+                if entered_alt_screen:
+                    print("\033[?25h\033[?1049l", end="", flush=True)
+            finally:
+                if settings is not None:
+                    # On macOS, restoring canonical mode without a flush sets PENDIN.
+                    termios.tcsetattr(fd, termios.TCSAFLUSH, settings)
+                signal.signal(signal.SIGTERM, old_sigterm)
 
 
 def main(builtin_vibes, user_vibes, argv=None, live_dir=LIVE_DIR):
@@ -1120,6 +1162,7 @@ def main(builtin_vibes, user_vibes, argv=None, live_dir=LIVE_DIR):
     parser.add_argument("--events", type=int, default=MAX_CARD_EVENTS,
                         help=f"Max recent events per card in board mode (default: {MAX_CARD_EVENTS})")
     parser.add_argument("--expand", action="store_true", help="Expand all task cards on startup")
+    parser.add_argument("--show-empty-fails", action="store_true", help="Show empty quick-fail cards on startup")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     parser.add_argument("--once", action="store_true", help="Render one snapshot and exit")
     args = parser.parse_args(argv)

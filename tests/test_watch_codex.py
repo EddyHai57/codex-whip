@@ -551,6 +551,36 @@ class WatchTests(WatchFixture):
         self.assertIn("⏳ 等待首个执行动作输出", self.snapshot("--label", "waiting"))
         self.assertIn("⚙ 执行命令: ssh example status", self.snapshot("--stream", "--label", "legacy"))
 
+    def test_once_filters_only_empty_quick_failures(self):
+        for duration in (0, 1, 2):
+            self.make_run(f"bounce-{duration}", status="failed", duration_sec=duration)
+        self.make_run("failure-command", "exec\nrun tests\n", status="failed", duration_sec=1)
+        self.make_run("failure-notes", "codex\n已记录错误。\n", status="failed", duration_sec=1)
+        self.make_run("failure-steps", "codex\n[TODO] ◐ 验证\n", status="failed", duration_sec=1)
+        self.make_run("failure-summary", status="failed", duration_sec=1, summary="测试失败")
+        self.make_run("failure-long", status="failed", duration_sec=3)
+        self.make_run("failure-string-duration", status="failed", duration_sec="1")
+        self.make_run("failure-bool-duration", status="failed", duration_sec=True)
+        self.make_run("failure-negative-duration", status="failed", duration_sec=-1)
+        self.make_run("failure-missing-duration", status="failed")
+        self.make_run("failure-tokens", status="failed", duration_sec=1, tokens="120")
+        for status in ("ask", "timeout", "violation"):
+            self.make_run(f"result-{status}", status=status, duration_sec=1)
+
+        board = self.snapshot()
+        self.assertIn("已隐藏空错(3) · --show-empty-fails", board)
+        for suffix in ("command", "notes", "steps", "summary", "long", "string-duration",
+                       "bool-duration", "negative-duration", "missing-duration", "tokens"):
+            self.assertIn(f"💥 failure-{suffix} ·", board)
+        for status in ("ask", "timeout", "violation"):
+            self.assertIn(f"result-{status} ·", board)
+        unfiltered = self.snapshot("--show-empty-fails")
+        self.assertNotIn("已隐藏空错", unfiltered)
+        for duration in (0, 1, 2):
+            self.assertNotIn(f"bounce-{duration}", board)
+            self.assertIn(f"💥 bounce-{duration} ·", unfiltered)
+        self.assertIn("(status=failed ·", self.snapshot("--stream", "--label", "bounce-0"))
+
     def test_event_limits_and_full_archive(self):
         total = 235
         meta = self.make_run("long", "".join(f"exec\ncommand-{i:03d}\n" for i in range(total)),
@@ -789,6 +819,7 @@ class WatchTests(WatchFixture):
         for cols in (141, 52):
             with self.subTest(cols=cols):
                 viewport = watch.BoardViewport()
+                viewport.follow_top = False
                 viewport.selected_id = "work-07"
                 viewport.scroll_top = 6
                 frame, visible = watch.render_board(trackers, watch.DEFAULT_VIBES, 0, args, set(), False,
@@ -811,6 +842,36 @@ class WatchTests(WatchFixture):
         frame, visible = watch.render_board(trackers, watch.DEFAULT_VIBES, 0, args, set(), False, False, None)
         self.assertEqual(len(visible), 12)
         self.assertIn("─" * 110, frame.splitlines())
+
+    def test_viewport_follows_new_top_and_recovers_when_selection_disappears(self):
+        now = int(time.time())
+        trackers = {}
+        for index in range(5):
+            run_id = f"run-{index}"
+            trackers[run_id] = watch.RunTracker(self.make_run(run_id, start_ts=now - index))
+        args = mock.Mock(label="", events=5, use_color=False)
+        viewport = watch.BoardViewport()
+
+        def visible_cards():
+            return watch.render_board(trackers, watch.DEFAULT_VIBES, 0, args, set(), False,
+                                      True, (140, 9), viewport)[1]
+
+        self.assertTrue(viewport.follow_top)
+        self.assertEqual(visible_cards(), ["run-0"])
+        trackers["new-run"] = watch.RunTracker(self.make_run("new-run", start_ts=now + 1))
+        self.assertEqual(visible_cards(), ["new-run"])
+        self.assertEqual(viewport.selected_id, "new-run")
+        self.assertEqual(viewport.scroll_top, 0)
+
+        viewport.move(1)
+        viewport.follow_top = False
+        self.assertEqual(visible_cards(), ["run-0"])
+        self.assertEqual(viewport.scroll_top, 1)
+        del trackers["run-0"]
+        self.assertEqual(visible_cards(), ["new-run"])
+        self.assertEqual(viewport.selected_id, "new-run")
+        self.assertEqual(viewport.scroll_top, 0)
+        self.assertTrue(viewport.follow_top)
 
     def test_legacy_stage_markers_track_outcomes_and_keep_latest_three(self):
         log = "codex\nOld note\n\nFirst visible\n\nSecond visible\n\nLatest note\n"
@@ -837,6 +898,8 @@ class Terminal:
     CLEAR = b"\x1b[H\x1b[J"
     CURSOR_HIDE = b"\x1b[?25l"
     CURSOR_SHOW = b"\x1b[?25h"
+    ALT_ENTER = b"\x1b[?1049h"
+    ALT_LEAVE = b"\x1b[?1049l"
 
     def __init__(self, test, *args, rows=70, cols=140):
         self.test = test
@@ -878,10 +941,10 @@ class Terminal:
 
     def assert_cbreak(self):
         self.test.assertFalse(termios.tcgetattr(self.slave)[3] & (termios.ICANON | termios.ECHO))
-        self.test.assertIn(self.CURSOR_HIDE, self.output)
+        self.test.assertTrue(self.output.startswith(self.ALT_ENTER + self.CURSOR_HIDE))
         self.test.assertNotIn(self.CURSOR_SHOW, self.output)
 
-    def assert_restored(self):
+    def wait_exit(self):
         # TCSAFLUSH waits for pending output, so read it as a terminal would.
         deadline = time.monotonic() + 5
         while self.process.poll() is None and time.monotonic() < deadline:
@@ -890,13 +953,77 @@ class Terminal:
         self.test.assertEqual(self.process.poll(), 0)
         while select.select([self.master], [], [], 0)[0]:
             self.read()
-        self.test.assertIn(self.CURSOR_HIDE, self.output)
-        self.test.assertIn(self.CURSOR_SHOW, self.output)
-        self.test.assertLess(self.output.index(self.CURSOR_HIDE), self.output.index(self.CURSOR_SHOW))
+
+    def assert_restored(self):
+        self.wait_exit()
+        self.test.assertTrue(self.output.startswith(self.ALT_ENTER + self.CURSOR_HIDE))
+        self.test.assertTrue(self.output.endswith(self.CURSOR_SHOW + self.ALT_LEAVE))
         self.test.assertEqual(termios.tcgetattr(self.slave), self.original)
 
 
 class WatchTerminalTests(WatchFixture):
+    def test_pty_follows_new_top_until_browsing_and_resumes_at_top(self):
+        now = int(time.time())
+        self.make_run("alpha", start_ts=now)
+        for index in range(1, 6):
+            self.make_run(f"older-{index}", start_ts=now - index)
+        terminal = Terminal(self, rows=13)
+        terminal.wait_frame(lambda frame: "┌─ [1] ▶ 🔥 alpha" in frame and "↓ 还有" in frame)
+
+        self.make_run("beta", start_ts=now + 1)
+        frame = terminal.wait_frame(lambda frame: "┌─ [1] ▶ 🔥 beta" in frame)
+        self.assertNotIn("↑ 还有", frame)
+        terminal.send(b"\x1b[B")
+        terminal.wait_frame(lambda frame: "▶ 🔥 alpha" in frame)
+
+        self.make_run("gamma", start_ts=now + 2)
+        frame = terminal.wait_frame(lambda frame: "↑ 还有" in frame and "▶ 🔥 alpha" in frame)
+        self.assertNotIn("🔥 gamma", frame)
+        terminal.send(b"t")
+        frame = terminal.wait_frame(lambda frame: "┌─ [1] ▶ 🔥 gamma" in frame)
+        self.assertNotIn("↑ 还有", frame)
+        self.make_run("delta", start_ts=now + 3)
+        terminal.wait_frame(lambda frame: "┌─ [1] ▶ 🔥 delta" in frame)
+
+        terminal.send(b"j")
+        terminal.wait_frame(lambda frame: "▶ 🔥 gamma" in frame)
+        terminal.send(b"\x1b[A")
+        terminal.wait_frame(lambda frame: "┌─ [1] ▶ 🔥 delta" in frame)
+        self.make_run("epsilon", start_ts=now + 4)
+        terminal.wait_frame(lambda frame: "┌─ [1] ▶ 🔥 epsilon" in frame)
+        terminal.send(b"q")
+        terminal.assert_restored()
+
+    def test_pty_toggles_empty_quick_failures(self):
+        self.make_run("empty-bounce", status="failed", duration_sec=0)
+        self.make_run("reported-failure", status="failed", duration_sec=1, summary="测试失败")
+        terminal = Terminal(self)
+        frame = terminal.wait_frame(lambda frame: "[e] 空错(1)" in frame and "💥 reported-failure" in frame)
+        self.assertNotIn("empty-bounce", frame)
+
+        terminal.send(b"e")
+        frame = terminal.wait_frame(lambda frame: "💥 empty-bounce" in frame and "💥 reported-failure" in frame)
+        self.assertIn("[e] 空错 ·", frame)
+
+        terminal.send(b"e")
+        frame = terminal.wait_frame(lambda frame: "[e] 空错(1)" in frame and "💥 reported-failure" in frame)
+        self.assertNotIn("empty-bounce", frame)
+        terminal.send(b"q")
+        terminal.assert_restored()
+
+    def test_pty_once_and_stream_keep_primary_screen(self):
+        self.make_run("primary-screen", "exec\nrun tests\n")
+        once = Terminal(self, "--once")
+        once.wait_exit()
+        self.assertIn("🔥 primary-screen".encode(), once.output)
+        stream = Terminal(self, "--stream")
+        stream.wait_frame(lambda frame: "run tests" in frame)
+        stream.process.send_signal(signal.SIGTERM)
+        stream.wait_exit()
+        for terminal in (once, stream):
+            self.assertNotIn(terminal.ALT_ENTER, terminal.output)
+            self.assertNotIn(terminal.ALT_LEAVE, terminal.output)
+
     def test_pty_sigwinch_redraws_before_next_poll(self):
         self.make_run("resize")
         terminal = Terminal(self, rows=14, cols=52)
@@ -1007,12 +1134,13 @@ class WatchTerminalTests(WatchFixture):
         frame = terminal.wait_frame(lambda frame: "按 [9] 展开" in frame and "按 [2] 展开" in frame)
         self.assertNotIn("beta detail", frame)
         self.write_meta(dict(beta, start_ts=now + 1))
-        terminal.wait_frame(lambda frame: "┌─ [1] 🔥 beta" in frame and "按 [2] 收起" in frame)
+        terminal.wait_frame(lambda frame: "┌─ [1] ▶ 🔥 beta" in frame and "按 [2] 收起" in frame)
 
         terminal.send(b"1")
         terminal.wait_frame(lambda frame: "beta detail" in frame and "alpha detail" in frame)
         terminal.send(b"2")
-        frame = terminal.wait_frame(lambda frame: "按 [2] 展开" in frame and "按 [9] 展开" in frame)
+        frame = terminal.wait_frame(lambda frame: "┌─ [2] ▶ 🔥 alpha" in frame
+                                    and "按 [2] 展开" in frame and "按 [9] 展开" in frame)
         self.assertNotIn("alpha detail", frame)
         self.assertIn("beta detail", frame)
 
