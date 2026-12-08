@@ -426,11 +426,12 @@ if [[ "$DISPLAY_LABEL" == "-" ]]; then
   DISPLAY_LABEL="$RUN_KEY"
 fi
 
+REMOTE_AUDIT_CMDS_JSON='[]'
 if [[ -n "$REMOTE_NAME" ]]; then
-  if ! REMOTE_CONTRACT="$(python3 - "${STATE_DIR}/remotes/${REMOTE_NAME}.json" "$DISPLAY_LABEL" "${REMOTE_RO_ROOTS[@]+"${REMOTE_RO_ROOTS[@]}"}" <<'PY'
+  if ! REMOTE_PROFILE_OUTPUT="$(python3 - "${STATE_DIR}/remotes/${REMOTE_NAME}.json" "$RUN_KEY" "$DISPLAY_LABEL" "${REMOTE_RO_ROOTS[@]+"${REMOTE_RO_ROOTS[@]}"}" <<'PY'
 import json, posixpath, re, sys
 
-profile_path, label, *extra_ro = sys.argv[1:]
+profile_path, run_id, label, *extra_ro = sys.argv[1:]
 
 def validate_roots(roots, field):
     if not isinstance(roots, list):
@@ -452,8 +453,8 @@ try:
     if not isinstance(profile, dict):
         raise ValueError("profile must be a JSON object")
     host = profile.get("host")
-    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@:-]*", host):
-        raise ValueError("host must match [A-Za-z0-9][A-Za-z0-9._@:-]*")
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@:/-]*", host):
+        raise ValueError("host must match [A-Za-z0-9][A-Za-z0-9._@:/-]*")
     rw = validate_roots(profile.get("rw_roots"), "rw_roots")
     if not rw:
         raise ValueError("rw_roots must not be empty")
@@ -461,6 +462,19 @@ try:
     ro.extend(validate_roots(extra_ro, "--remote-ro"))
     if any(contains(w, r) or contains(r, w) for w in rw for r in ro):
         raise ValueError("rw_roots and ro_roots must not overlap")
+    lock_file = None
+    if "lock_file" in profile:
+        lock_file = validate_roots([profile["lock_file"]], "lock_file")[0]
+        if not any(lock_file != w and contains(w, lock_file) for w in rw) or any(contains(r, lock_file) for r in ro):
+            raise ValueError("lock_file must be a file path strictly inside rw_roots and outside ro_roots")
+    audit_commands = profile.get("audit_commands", [])
+    if not isinstance(audit_commands, list) or len(audit_commands) > 64 or any(
+        not isinstance(cmd, str) or len(cmd) > 64 or not re.fullmatch(r"[A-Za-z0-9._/-]+", cmd)
+        or ".." in cmd.split("/") or cmd.startswith("/") or cmd.endswith("/")
+        for cmd in audit_commands
+    ):
+        raise ValueError("audit_commands must be a list of at most 64 tokens (1–64 chars) matching [A-Za-z0-9._/-]+"
+                         " without '..' components or leading/trailing '/'")
     max_gpus = profile.get("max_gpus")
     if "max_gpus" in profile and (type(max_gpus) is not int or max_gpus < 0):
         raise ValueError("max_gpus must be a non-negative integer")
@@ -471,21 +485,33 @@ except (OSError, ValueError) as exc:
     sys.exit(f"Error: invalid remote profile {profile_path}: {exc}")
 
 gpu_limit = f"use at most {max_gpus} GPU(s)" if max_gpus is not None else "use only the GPUs needed for the task"
+print(json.dumps(audit_commands))
 print(f"""Remote Boundary Contract
-This collaboration contract relies on the worker to follow it and provides no kernel isolation.
+This prompt-level contract applies to cooperating codex-whip workers and provides no kernel isolation.
 Host: {host}
 RW_ROOTS: {json.dumps(rw)}. Read, write, and delete only within these roots, except for reads under RO_ROOTS. Keep HF_HOME, TORCH_HOME, and TMPDIR inside RW_ROOTS.
 RO_ROOTS: {json.dumps(ro)}. Read only. Never modify, create, or delete here. All other remote paths are off-limits.
 Run nvidia-smi first, use idle GPUs only, set CUDA_VISIBLE_DEVICES, and {gpu_limit}. Never use broad pkill or killall. Tag your processes and tmux sessions {json.dumps('codex-' + label)} and stop only those with that tag.
+Perform only remote writes explicitly authorized in the brief.
 Edit code locally, sync only to RW_ROOTS, and never use rsync --delete on parent directories.
-Return status "ask" if you need sudo, a path outside the roots, a GPU when none is free, or disk cleanup.""")
+Return status "ask" if you need sudo, a path outside the roots, a GPU when none is free, or disk cleanup.
+For remote wrappers or commands outside audit visibility, report redacted operations, outcomes, and evidence pointers in checks. Never include raw credentials, tokens, or signed URLs in checks.""")
 if notes:
     print("Profile notes:", json.dumps(notes))
+if lock_file is not None:
+    print(f"""
+LOCK_FILE: {json.dumps(lock_file)} (owner run_id={json.dumps(run_id)}, label={json.dumps(label)}).
+Before any other remote write, check LOCK_FILE. If absent, acquire it atomically with noclobber (set -C) and record run_id, label, and task. This is the sole allowed write without holding the lock.
+Proceed with remote writes only when this run_id owns LOCK_FILE. If acquisition loses a race, check the existing owner. If the lock belongs to another run_id, its owner cannot be verified, or it appears stale, leave it untouched and return status: "ask" so the commander can verify remote jobs and explicitly authorize cleanup or takeover.
+Hold LOCK_FILE while this run's remote writes or spawned remote background jobs are active. Release it only after confirming that this run still owns LOCK_FILE and all its remote writes and background jobs have finished.""")
 PY
 )"; then
     rmdir "$RUN_DIR"
     exit 2
   fi
+  # The first line is the startup audit snapshot; the remaining lines are the prompt contract.
+  REMOTE_AUDIT_CMDS_JSON="${REMOTE_PROFILE_OUTPUT%%$'\n'*}"
+  REMOTE_CONTRACT="${REMOTE_PROFILE_OUTPUT#*$'\n'}"
   PROMPT="${REMOTE_CONTRACT}"$'\n\n'"${PROMPT}"
 fi
 
@@ -849,11 +875,13 @@ fi
 REMOTE_CMD_COUNT=""
 REMOTE_AUDIT="${RUN_DIR}/remote_audit.log"
 if [[ "$NETWORK_MODE" != "off" ]]; then
-  if ! REMOTE_CMD_COUNT="$(python3 - "$LOG_FILE" "$REMOTE_AUDIT" "$REMOTE_NAME" <<'PY'
-import os, re, sys
+  if ! REMOTE_CMD_COUNT="$(python3 - "$LOG_FILE" "$REMOTE_AUDIT" "$REMOTE_NAME" "$REMOTE_AUDIT_CMDS_JSON" <<'PY'
+import json, os, re, sys
 
-log_path, audit_path, profile = sys.argv[1:]
-remote_tool = re.compile(r"(?:^|[\s/;&|('`\"])(?:ssh|scp|rsync|sftp)(?=$|[\s;&|)'`\"])")
+log_path, audit_path, profile, audit_commands_json = sys.argv[1:]
+extra_audit_cmds = json.loads(audit_commands_json)
+tool_alts = ["ssh", "scp", "rsync", "sftp"] + [re.escape(c) for c in extra_audit_cmds]
+remote_tool = re.compile(r"(?:^|[\s/;&|('`\"])(?:" + "|".join(tool_alts) + r")(?=$|[\s;&|)'`\"])")
 commands = {}
 command_lines = None
 with open(log_path, encoding="utf-8", errors="replace") as log:

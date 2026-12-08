@@ -13,6 +13,16 @@ description: >-
 
 Use the local Codex CLI as your **default execution worker** while you remain the **planner, verifier, and communicator**. Never dump Codex's verbose raw logs into the main conversation — consume only its structured JSON receipt plus real artifacts (`git diff`, tests, or on-disk reports).
 
+## Roles and Flow
+
+- **User** states the need and signs off on the plan.
+- **Commander** (Claude Code or Antigravity, one active at a time) defines the plan and verifies the work.
+- **Executor** (Codex via `codex-whip`) implements the approved plan.
+
+Need → commander plan with fixed interfaces and acceptance criteria → user sign-off → Codex implements → commander reads the diff, re-runs tests, and checks raw artifacts → independent Codex review (`--mode review --model sol --effort high`, Blocker/Major only, max two rounds) → merge.
+
+For major decisions on routes or roadmaps, gates or decision rules, paid actions, public releases, or data-contract changes, the active commander may ask the other commander for an independent plan and reconcile the plans item by item. Before user sign-off, run at most **one** fresh `--mode review --model astra --effort high` per major decision to surface dissent. Present each disagreement with the commander's position and let the user decide. Review output never triggers another dissent round. Skip dissent review for minor tasks or user-specified flows.
+
 ## 1. Locate the Wrapper Scripts
 
 Scripts live inside this skill folder under `scripts/`:
@@ -36,14 +46,27 @@ Invoke the fixed script path directly (avoid `$()` or chained shell wrappers so 
 - **Resume (`--resume <uuid|name>`)**. The wrapper accepts a UUID, an exact ledger label, or a unique substring. Unknown and ambiguous names exit `2`, as does combining `--resume` with `--worktree`. Resume applies the current invocation's network and search options and uses `workspace-write` unless `--yolo` is set.
 - **Context File Pointers (`--context-file <path>`)**: repeatable path to an existing plan, design doc, or reference file. The wrapper validates each path exists and prepends a pointer header so Codex reads them directly from disk instead of forcing you to copy prose into the brief.
 - **Scope Gate (`--allow-path <rel-path>`)**. Pass repeatable repo-relative prefixes, including dotfiles or directories such as `--allow-path .config/`. The gate compares against pre-run fingerprints and the original `HEAD`. It prints `codex_scope_gate=VIOLATION` and exits `3` for changes outside the allowed paths or a moved `HEAD`.
-- **Remote boundary (`--remote <name>`)**. Store profiles in `${CODEX_WHIP_HOME:-$HOME/.codex-whip}/remotes/<name>.json`. Set `host` and a non-empty `rw_roots` list. Optionally set `ro_roots`, a non-negative integer `max_gpus`, and string `notes`. Roots must be absolute, contain no `..` components, and keep read/write and read-only paths disjoint. Repeat `--remote-ro <abs>` to add read-only roots for one run. The runner adds a collaboration contract to the prompt that relies on the worker to follow it and provides no kernel isolation.
-- **Observed remote commands**. With shell networking on or `--yolo`, the runner scans raw `exec` log entries for `ssh`, `scp`, `rsync`, and `sftp`. When it observes a match or loads a remote profile, it prints `codex_remote_cmds_observed` and `codex_remote_audit` and writes a deduplicated `remote_audit.log`. Coverage depends on what the CLI logs and what the text scan recognizes.
+- **Remote boundary (`--remote <name>`)**. Store profiles in `${CODEX_WHIP_HOME:-$HOME/.codex-whip}/remotes/<name>.json`. Set `host` to a compact target matching `[A-Za-z0-9][A-Za-z0-9._@:/-]*` (e.g. `bastion/gpu-01`) and set a non-empty `rw_roots` list. Optional fields include `ro_roots`, a non-negative integer `max_gpus`, and string `notes` for longer connection instructions. Roots must be absolute, contain no `..` components, and keep read/write and read-only paths disjoint. Repeat `--remote-ro <abs>` to add read-only roots for one run.
+  - `lock_file` is optional. Use an absolute file path strictly inside one of `rw_roots` (not an `rw_root` directory itself), without `..` components or control characters.
+  - `audit_commands` is optional. Use a list of up to 64 non-empty command or script tokens such as `["run.py", "scripts/remote.sh"]`. Each token must match `[A-Za-z0-9._/-]+`, be at most 64 characters, and contain no `..` path components or leading or trailing `/`. The runner snapshots the list at startup.
+- **Observed remote commands**. With shell networking on or `--yolo`, the runner scans raw `exec` entries for `ssh`, `scp`, `rsync`, `sftp`, and the startup `audit_commands`. When it observes a match or loads a remote profile, it writes deduplicated command texts to `remote_audit.log` and prints the log path as `codex_remote_audit`. `codex_remote_cmds_observed` counts distinct matched command texts. This best-effort text scan depends on CLI log coverage and the configured tokens.
 - **Worktree isolation (`--worktree`)**: for large/risky refactors or background writes inside a Git repo, pass `--worktree` (implies `--persist`). Inspect `git -C <codex_workdir> diff` before landing changes, then clean up with `--delete`.
 - **Timeout (`--timeout <sec>`)**: defaults to `600` seconds (exits `124` on timeout and kills the process group cleanly). Pass `0` to disable or a higher value for long builds.
+
+### Remote writes and audit
+
+Only Codex performs remote writes explicitly authorized in the brief. Commanders may run read-only checks. The prompt-level single-writer contract applies to cooperating `codex-whip` workers and provides no kernel isolation.
+
+- With `lock_file` configured, acquire it before any other remote write. If absent, create it atomically with `noclobber` (`set -C`) and record the unique `run_id`, human-readable `label`, and task. Creating the lock is the sole write allowed without holding it.
+- If the lock belongs to another `run_id`, its owner cannot be verified, or it appears stale, leave it untouched and return `status: "ask"`. The commander verifies remote jobs and must explicitly authorize any cleanup or takeover.
+- Hold the lock while remote writes or spawned remote background jobs are active. The holder releases it only after confirming that its remote writes and background jobs have finished.
+- Add relevant wrapper tokens to `audit_commands`. If a wrapper or command falls outside audit visibility, require Codex to report redacted remote operations, outcomes, and evidence pointers in `checks`. Never include raw credentials, tokens, or signed URLs in `checks`.
 
 ## 3. Session Lifecycle, Named Ledger & Cleanup
 
 State is stored outside the repo in `~/.codex-whip/sessions.tsv` (shared automatically across Antigravity and Claude Code):
+
+**Commander handoff**. Claude Code and Antigravity share no conversation memory. Read the project's handoff snapshot and decision log first on takeover, and update both after substantive changes. Record the active `run_id` and `label` when dispatching a long background run. Before `--resume`, check live status with `codex-watch --once` and read the latest receipt to confirm no run for that session is in flight.
 
 - **One-off tasks (default ephemeral)**: omit `--persist`. Nothing enters Codex's saved history. Always use ephemeral mode for single lookups and **independent code reviews** (`--mode review`).
 - **Milestone start (`--persist --label "<short-name>"`)**: always assign a clear, human-readable `--label` (e.g. `auth-refactor-v2`). Surface both the `--label` name and `codex_session_id=<UUID>` once briefly to the user.
@@ -157,7 +180,7 @@ Act as an encouraging, high-standards engineering manager — **lively in Chines
 ### Independent Verification Gate & Capped 2-Round Review
 
 Never relay Codex's claims blindly:
-- **After implementation**: check `codex_scope_gate` (if `--allow-path` was used), confirm acceptance tests were not weakened/tampered with, inspect `git status` / `git diff` yourself, and run or verify tests before reporting success.
+- **After implementation**: check `codex_scope_gate` (if `--allow-path` was used), confirm acceptance tests were not weakened/tampered with, read every diff, re-run tests, and check raw artifacts (hashes, logs, receipts) yourself before reporting success.
 - **After research/review**: spot-check cited `file:line` references (or read the on-disk report in `evidence_refs`).
 - **Independent Review (hard cap: 2 rounds max)**:
   - Always use `--mode review` (fresh ephemeral `sol` `high`, hard-locked `read-only`) on the diff — never resume the coding session.

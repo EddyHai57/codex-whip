@@ -25,6 +25,15 @@ if os.environ.get("MOCK_TIMEOUT"):
 if os.environ.get("MOCK_RELEASE"):
     while not Path(os.environ["MOCK_RELEASE"]).exists():
         time.sleep(0.01)
+if os.environ.get("MOCK_REMOTE_PROFILE"):
+    profile_path = Path(os.environ["MOCK_REMOTE_PROFILE"])
+    replacement = os.environ.get("MOCK_REPLACEMENT_AUDIT_COMMAND")
+    if replacement:
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        profile["audit_commands"] = [replacement]
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    else:
+        profile_path.unlink()
 if os.environ.get("MOCK_WRITE_PATH"):
     path = Path(os.environ["MOCK_WRITE_PATH"])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,7 +41,7 @@ if os.environ.get("MOCK_WRITE_PATH"):
     if os.environ.get("MOCK_STAGE"):
         subprocess.run(["git", "add", "--", str(path)], check=True)
 if os.environ.get("MOCK_REMOTE_LOG"):
-    command = "ssh host nvidia-smi"
+    command = os.environ.get("MOCK_REMOTE_COMMAND", "ssh host nvidia-smi")
     if os.environ["MOCK_REMOTE_LOG"] == "multiline":
         command = "failed=0\\n" + command
     for _ in range(2):
@@ -145,7 +154,9 @@ class RunCodexTests(unittest.TestCase):
         profile.update(overrides)
         profiles = self.home / "remotes"
         profiles.mkdir(exist_ok=True)
-        (profiles / f"{name}.json").write_text(json.dumps(profile), encoding="utf-8")
+        path = profiles / f"{name}.json"
+        path.write_text(json.dumps(profile), encoding="utf-8")
+        return path
 
     def test_run_network_and_search(self):
         for args, search, enabled, mode in (
@@ -253,16 +264,23 @@ class RunCodexTests(unittest.TestCase):
                          "codex-demo-label", 'Return status "ask"', "- context.md", "test prompt"):
             self.assertIn(expected, prompt)
         self.assertNotIn("context contents", prompt)
+        self.assertNotIn("LOCK_FILE:", prompt)
         self.assertNotIn("--remote", argv)
         header = self.header(result)
         self.assertEqual(header["codex_remote"], "p")
         self.assertEqual(header["codex_remote_cmds_observed"], "0")
         self.assertEqual(Path(header["codex_remote_audit"]).read_text(encoding="utf-8"), "")
 
+    def test_remote_host_accepts_bastion_target(self):
+        self.write_profile(host="bastion/gpu-01")
+        result = self.run_whip("--remote", "p")
+        self.assertIn("\nHost: bastion/gpu-01\n", self.argv(result)[-1])
+
     def test_invalid_remote_profiles(self):
         for overrides in ({"ro_roots": ["/work/job/read"]}, {"ro_roots": ["/"]},
                           {"rw_roots": ["/work/../job"]}, {"rw_roots": []},
                           {"host": ""}, {"host": "-option"}, {"host": "host with space"},
+                          {"host": "host\n"}, {"host": "host;other"},
                           {"max_gpus": True}):
             with self.subTest(overrides=overrides):
                 self.write_profile(**overrides)
@@ -275,6 +293,73 @@ class RunCodexTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.run_whip(*args, expected=2)
                 self.assertFalse(self.invoked.exists())
+
+    def test_remote_lock_contract_uses_run_id(self):
+        self.write_profile(lock_file="/work//job/./.lock")
+        result = self.run_whip("--remote", "p", "--label", "demo-label")
+        prompt = self.argv(result)[-1]
+        log = Path(self.header(result)["codex_log"])
+        run_id = json.loads(self.live_meta(log.parent).read_text(encoding="utf-8"))["run_id"]
+        self.assertEqual(run_id, log.parent.name)
+        for expected in (
+            f'LOCK_FILE: "/work/job/.lock" (owner run_id="{run_id}", label="demo-label").',
+            "Before any other remote write", "atomically with noclobber (set -C)",
+            "record run_id, label, and task", "only when this run_id owns LOCK_FILE",
+            "lock belongs to another run_id", 'leave it untouched and return status: "ask"',
+            "all its remote writes and background jobs have finished",
+            "report redacted operations, outcomes, and evidence pointers in checks",
+        ):
+            self.assertIn(expected, prompt)
+
+    def test_remote_lock_rejects_invalid_paths(self):
+        for lock_file in ("/work/job", "/work/job/.", "/work/job-other/.lock", "/work/job-data/.lock", "job/.lock",
+                          "/work/job/sub/../.lock", "/work/job/.lock\n", "", None, 1):
+            with self.subTest(lock_file=lock_file):
+                self.write_profile(lock_file=lock_file)
+                result = self.run_whip("--remote", "p", expected=2)
+                self.assertIn("lock_file", result.stderr)
+                self.assertFalse(self.invoked.exists())
+
+    def test_remote_audit_rejects_invalid_command_tokens(self):
+        for audit_commands in ("run.py", None, [5], [""], ["run script"], ["run\n.py"],
+                               ["../run.py"], ["scripts/../run.py"], ["/run.py"], ["scripts/"],
+                               ["run;py"], ["a" * 65], ["run.py"] * 65):
+            with self.subTest(audit_commands=audit_commands):
+                self.write_profile(audit_commands=audit_commands)
+                result = self.run_whip("--remote", "p", expected=2)
+                self.assertIn("audit_commands", result.stderr)
+                self.assertFalse(self.invoked.exists())
+
+    def test_remote_audit_captures_wrapper_commands(self):
+        self.write_profile(audit_commands=["run.py", "scripts/remote.sh"])
+        for command, expected in (("python3 run.py --check", True),
+                                  ("./scripts/remote.sh --check", True),
+                                  ("python3 runXpy --check", False)):
+            with self.subTest(command=command):
+                result = self.run_whip("--remote", "p", MOCK_REMOTE_LOG="1",
+                                       MOCK_REMOTE_COMMAND=command)
+                header = self.header(result)
+                self.assertEqual(header["codex_remote_cmds_observed"], "1" if expected else "0")
+                audit = Path(header["codex_remote_audit"])
+                self.assertEqual(audit.read_text(encoding="utf-8"), command + "\n" if expected else "")
+
+    def test_remote_audit_keeps_startup_snapshot_after_profile_changes(self):
+        command = "python3 run.py --check"
+        for replacement in ("other.py", ""):
+            with self.subTest(replacement=replacement):
+                profile = self.write_profile(audit_commands=["run.py"])
+                result = self.run_whip("--remote", "p", MOCK_REMOTE_LOG="1",
+                                       MOCK_REMOTE_COMMAND=command, MOCK_REMOTE_PROFILE=str(profile),
+                                       MOCK_REPLACEMENT_AUDIT_COMMAND=replacement)
+                if replacement:
+                    self.assertEqual(json.loads(profile.read_text(encoding="utf-8"))["audit_commands"],
+                                     [replacement])
+                else:
+                    self.assertFalse(profile.exists())
+                header = self.header(result)
+                self.assertEqual(header["codex_remote_cmds_observed"], "1")
+                audit = Path(header["codex_remote_audit"])
+                self.assertEqual(audit.read_text(encoding="utf-8"), command + "\n")
 
     def test_invalid_remote_name_rejected_even_with_profile(self):
         self.write_profile(name="bad name")
