@@ -498,7 +498,7 @@ LOG_FILE="${RUN_DIR}/raw.log"
 touch "$LOG_FILE"
 ln -sfn "$LOG_FILE" "$LATEST_LOG_LINK"
 
-LIVE_DIR="/tmp/codex-whip-live"
+LIVE_DIR="${CODEX_WHIP_LIVE_DIR:-/tmp/codex-whip-live}"
 mkdir -p "$LIVE_DIR"
 LIVE_META="${LIVE_DIR}/${RUN_KEY}.json"
 
@@ -680,7 +680,8 @@ data = {
     "label_log": label_log,
     "workdir": workdir,
     "start_ts": int(start_ts),
-    "pid": os.getpid(),
+    "pid": os.getppid(),
+    "pid_role": "wrapper",
     "status": "running",
 }
 tmp = meta_path + ".tmp"

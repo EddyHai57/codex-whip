@@ -70,6 +70,9 @@ Write the brief containing only:
 4. **Verification**: exact test/check commands Codex must execute and report in `checks`.
 5. **Output rule**: concise, factual, strictly matching `resources/result.schema.json` — zero filler.
 
+For non-trivial `run` briefs, include by default an instruction to emit a commentary line like `[TODO] ✓ Step A | ◐ Step B | ○ Step C`.
+Use this convention exclusively in `run` briefs. `codex-watch` treats it as a display-only heuristic.
+
 ## 5. Invoking, Foreground vs. Background & Opening Interactively
 
 ### Foreground vs. Background Dispatch

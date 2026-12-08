@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -21,6 +22,9 @@ print("session id: {SESSION_ID}", flush=True)
 print("workdir:", os.environ.get("MOCK_REPORTED_WORKDIR", str(Path.cwd())), flush=True)
 if os.environ.get("MOCK_TIMEOUT"):
     time.sleep(20)
+if os.environ.get("MOCK_RELEASE"):
+    while not Path(os.environ["MOCK_RELEASE"]).exists():
+        time.sleep(0.01)
 if os.environ.get("MOCK_WRITE_PATH"):
     path = Path(os.environ["MOCK_WRITE_PATH"])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +56,7 @@ class RunCodexTests(unittest.TestCase):
         self.temp = Path(temp.name)
         self.repo = self.temp / "repo"
         self.home = self.temp / "whip-home"
+        self.live = self.temp / "live"
         self.home.mkdir()
         self.invoked = self.temp / "invoked"
         self.run_dirs = set()
@@ -69,6 +74,7 @@ class RunCodexTests(unittest.TestCase):
         )
         ln.chmod(0o755)
         self.env = dict(os.environ, CODEX_BIN=str(mock), CODEX_WHIP_HOME=str(self.home),
+                        CODEX_WHIP_LIVE_DIR=str(self.live),
                         CODEX_WHIP_TIMEOUT="10", MOCK_INVOKED=str(self.invoked),
                         MOCK_LINK_DIR=str(self.temp), PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -78,13 +84,21 @@ class RunCodexTests(unittest.TestCase):
         )
 
     def live_meta(self, run_dir):
-        return Path("/tmp/codex-whip-live") / (run_dir.name + ".json")
+        return self.live / (run_dir.name + ".json")
 
     def cleanup_run(self, run_dir):
         meta = self.live_meta(run_dir)
         if meta.exists():
             meta.unlink()
         shutil.rmtree(run_dir)
+
+    def remember_run_dir(self):
+        latest = self.temp / "codex-whip-latest.log"
+        if latest.is_symlink():
+            run_dir = Path(os.readlink(latest)).parent
+            if run_dir not in self.run_dirs:
+                self.run_dirs.add(run_dir)
+                self.addCleanup(self.cleanup_run, run_dir)
 
     def run_whip(self, *args, expected=0, cwd=None, **mock_env):
         if self.invoked.exists():
@@ -95,12 +109,7 @@ class RunCodexTests(unittest.TestCase):
         cmd.extend(args)
         result = subprocess.run(cmd, cwd=cwd or self.repo, env=dict(self.env, **mock_env),
                                 capture_output=True, text=True, timeout=15)
-        latest = self.temp / "codex-whip-latest.log"
-        if latest.is_symlink():
-            run_dir = Path(os.readlink(latest)).parent
-            if run_dir not in self.run_dirs:
-                self.run_dirs.add(run_dir)
-                self.addCleanup(self.cleanup_run, run_dir)
+        self.remember_run_dir()
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
 
@@ -310,6 +319,33 @@ class RunCodexTests(unittest.TestCase):
         result = self.run_whip("--timeout", "1", expected=124, MOCK_TIMEOUT="1")
         self.assertEqual(self.header(result)["codex_timeout_sec"], "1")
         self.assertIn("TIMEOUT after 1s", result.stdout)
+
+    def test_live_metadata_records_inflight_wrapper_pid_in_isolated_dir(self):
+        release = self.temp / "release-worker"
+        wrapper = subprocess.Popen(["/bin/bash", str(RUNNER), "--prompt", "test prompt"],
+                                   cwd=self.repo, env=dict(self.env, MOCK_RELEASE=str(release)),
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 5
+            while not self.invoked.exists() and wrapper.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self.invoked.exists())
+            self.assertIsNone(wrapper.poll())
+            paths = list(self.live.glob("*.json"))
+            self.assertEqual(len(paths), 1)
+            meta = json.loads(paths[0].read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "running")
+            self.assertEqual(meta["pid_role"], "wrapper")
+            self.assertEqual(meta["pid"], wrapper.pid)
+            os.kill(meta["pid"], 0)
+        finally:
+            release.touch()
+            try:
+                stdout, stderr = wrapper.communicate(timeout=15)
+            finally:
+                self.remember_run_dir()
+        self.assertEqual(wrapper.returncode, 0, stdout + stderr)
+        self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["status"], "done")
 
 
 if __name__ == "__main__":
