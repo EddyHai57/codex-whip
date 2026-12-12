@@ -433,5 +433,13 @@ class RunCodexTests(unittest.TestCase):
         self.assertEqual(json.loads(paths[0].read_text(encoding="utf-8"))["status"], "done")
 
 
+    def test_model_alias_astra_uses_gpt_6_3_astra(self):
+        result = self.run_whip("--model", "astra")
+        argv = self.argv(result)
+        idx = argv.index("-m")
+        self.assertEqual(argv[idx + 1], "gpt-6.3-astra")
+        self.assertTrue(self.header(result)["codex_model"].startswith("gpt-6.3-astra "))
+
+
 if __name__ == "__main__":
     unittest.main()

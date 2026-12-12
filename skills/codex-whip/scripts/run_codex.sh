@@ -203,7 +203,7 @@ while [[ $# -gt 0 ]]; do
     --model)
       case "$2" in
         sol) MODEL="gpt-6.2-sol" ;;
-        astra) MODEL="gpt-6.2-astra" ;;
+        astra) MODEL="gpt-6.3-astra" ;;
         *) MODEL="$2" ;;
       esac
       shift 2 ;;

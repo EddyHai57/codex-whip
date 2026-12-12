@@ -1173,5 +1173,11 @@ class WatchTerminalTests(WatchFixture):
                 terminal.assert_restored()
 
 
+    def test_short_model_strips_gpt_version_prefix(self):
+        self.assertEqual(watch.short_model("gpt-6.2-sol", "high"), "sol/high")
+        self.assertEqual(watch.short_model("gpt-6.3-astra", "high"), "astra/high")
+        self.assertEqual(watch.short_model("gpt-6.2-astra", "xhigh"), "astra/xhigh")
+
+
 if __name__ == "__main__":
     unittest.main()

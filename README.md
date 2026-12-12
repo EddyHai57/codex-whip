@@ -4,7 +4,7 @@ English | [中文文档](./README_zh.md)
 
 **Tame the OpenAI Codex CLI into a silent, schema-locked execution worker for Google Antigravity & Claude Code.**
 
-> Use your primary agent (**Gemini 4 Neon** or **Claude Opus**) to plan, verify, and talk to you — whip **Codex (`gpt-6.2-sol` / `gpt-6.2-astra`)** to burn your Pro quota on heavy coding, deep research, and capped read-only reviews, without its rambling prose polluting your main conversation.
+> Use your primary agent (**Gemini 4 Neon** or **Claude Opus**) to plan, verify, and talk to you — whip **Codex (`gpt-6.2-sol` / `gpt-6.3-astra`)** to burn your Pro quota on heavy coding, deep research, and capped read-only reviews, without its rambling prose polluting your main conversation.
 
 ---
 

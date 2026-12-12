@@ -3,7 +3,7 @@ name: codex-whip
 description: >-
   Default execution harness delegating substantial coding, multi-file refactoring,
   deep codebase/web research, and independent code reviews to the local OpenAI Codex
-  CLI (gpt-6.2-sol / gpt-6.2-astra) as a silent, schema-locked worker. Use proactively
+  CLI (gpt-6.2-sol / gpt-6.3-astra) as a silent, schema-locked worker. Use proactively
   after plans are clear for non-trivial implementation, when doing heavy exploration
   or debugging, for independent read-only diff reviews, or whenever managing named
   Codex milestone sessions while keeping the main conversation clean and verified.
@@ -40,7 +40,7 @@ Invoke the fixed script path directly (avoid `$()` or chained shell wrappers so 
   - `review` locks `-s read-only --ephemeral` for independent reviews and read-only diagnostics. It rejects `--persist`, `--worktree`, `--resume`, `--yolo`, `--offline`, `--no-search`, `--remote`, `--delete`, `--archive`, and `--cleanup-all`. Use `--mode run --cd /tmp` for research that must write a report under `/tmp`.
 - **Model & Effort**:
   - Default: `--model sol --effort high` (`gpt-6.2-sol`, `high`) — routine coding, refactoring, PR/code review, targeted research.
-  - Hard tasks: `--model astra --effort high` (or `xhigh`) (`gpt-6.2-astra`) — complex multi-file debugging, deep root-cause analysis, tricky architecture/algorithms.
+  - Hard tasks: `--model astra --effort high` (or `xhigh`) (`gpt-6.3-astra`) — complex multi-file debugging, deep root-cause analysis, tricky architecture/algorithms.
   - **Speed / Fast toggle (`--fast` / `--no-fast` / `--service-tier`)**: by default inherits `~/.codex/config.toml` (`service_tier`). Pass `--fast` (`priority`) for urgent foreground runs or `--no-fast` (`standard`) to save quota on non-urgent background runs.
 - **Network and search (`run_codex.sh`)**. Run mode enables live web search and workspace network access by default. `--no-search` keeps network access on and disables web search. `--offline` disables both and rejects `--yolo` and `--remote`. Both flags override `--search`. Review disables shell network access and defaults to disabled web search. Pass `--search` in review to enable live web search. See `codex_search` and `codex_network` in the output header. Disabling search also disables ChatGPT apps and connectors for that run (`codex_apps=off`).
 - **Resume (`--resume <uuid|name>`)**. The wrapper accepts a UUID, an exact ledger label, or a unique substring. Unknown and ambiguous names exit `2`, as does combining `--resume` with `--worktree`. Resume applies the current invocation's network and search options and uses `workspace-write` unless `--yolo` is set.

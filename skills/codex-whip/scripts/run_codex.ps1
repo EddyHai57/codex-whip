@@ -41,7 +41,7 @@ $CdExplicit = $PSBoundParameters.ContainsKey("Cd")
 
 switch ($Model) {
     "sol" { $Model = "gpt-6.2-sol" }
-    "astra" { $Model = "gpt-6.2-astra" }
+    "astra" { $Model = "gpt-6.3-astra" }
 }
 if ($Worktree) { $Persist = $true }
 if ($Fast -and $NoFast) { Write-Error "Cannot specify both -Fast and -NoFast."; exit 2 }

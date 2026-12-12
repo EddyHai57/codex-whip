@@ -220,7 +220,8 @@ def safe_slug(text):
     return (s[:40] or "task")
 
 def short_model(model, effort):
-    return f"{str(model).replace('gpt-6.2-', '')}/{effort}"
+    short = re.sub(r"^gpt-\d+(?:\.\d+)?-", "", str(model))
+    return f"{short}/{effort}"
 
 def clean_cmd(cmd_line):
     s = cmd_line.strip()

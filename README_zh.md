@@ -4,7 +4,7 @@
 
 **把本地 OpenAI Codex CLI 驯化成静默、强约束的执行工蜂，作为默认执行层接入 Google Antigravity 与 Claude Code。**
 
-> 由你喜欢的主控 Agent（**Gemini 4 Neon** 或 **Claude Opus**）负责思考规划、拍板前对比、验收和与你对话；**鞭策 Codex（`gpt-6.2-sol` / `gpt-6.2-astra`）**吃满你的 Pro 订阅额度去干重活、做联网调研和封顶只读审查，同时彻底挡住它的“怪话”和历史垃圾，绝不污染主对话上下文。
+> 由你喜欢的主控 Agent（**Gemini 4 Neon** 或 **Claude Opus**）负责思考规划、拍板前对比、验收和与你对话；**鞭策 Codex（`gpt-6.2-sol` / `gpt-6.3-astra`）**吃满你的 Pro 订阅额度去干重活、做联网调研和封顶只读审查，同时彻底挡住它的“怪话”和历史垃圾，绝不污染主对话上下文。
 
 ---
 
